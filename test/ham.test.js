@@ -1,6 +1,6 @@
 import {describe, test} from "node:test"
 import assert from "node:assert/strict"
-import Ham from "../src/ham.js"
+import Ham, {trimGraph} from "../src/ham.js"
 
 // A change setting one property on soul, with a state in the past so it's
 // applied rather than deferred.
@@ -8,45 +8,33 @@ const change = (soul, age) => ({
   [soul]: {_: {"#": soul, ">": {value: Date.now() - age}}, value: soul},
 })
 
-describe("Ham.mix graph limit", () => {
-  test("removes the oldest souls once over the limit", async () => {
+describe("trimGraph", () => {
+  test("removes the older half of the souls", async () => {
     const graph = {}
     const hasNode = new Set()
     for (let i = 0; i < 150; i++) {
       hasNode.add(`soul${i}`)
-      await Ham.mix(
-        change(`soul${i}`, 1000 - i),
-        graph,
-        hasNode,
-        false,
-        {},
-        100,
-      )
+      await Ham.mix(change(`soul${i}`, 1000 - i), graph, false, {})
     }
 
-    const size = Object.keys(graph).length
-    assert.ok(size >= 90 && size <= 100, `graph has ${size} souls`)
+    assert.equal(trimGraph(graph, hasNode), 75)
+    assert.equal(Object.keys(graph).length, 75)
     assert.ok(graph.soul149, "the newest soul is kept")
     assert.equal(graph.soul0, undefined, "the oldest soul is removed")
     assert.equal(hasNode.has("soul0"), false)
     assert.equal(hasNode.has("soul149"), true)
   })
 
-  test("limits souls added to the graph outside Ham.mix", async () => {
-    // Like souls wire.js adds from store reads, which Ham.mix doesn't count
-    // until it next counts the whole graph.
+  test("orders souls by their newest state", async () => {
     const graph = {}
-    for (let i = 0; i < 200; i++) {
-      graph[`read${i}`] = {
-        _: {"#": `read${i}`, ">": {value: i}},
-        value: i,
-      }
-    }
-    for (let i = 0; i < 1000; i++) {
-      await Ham.mix(change("written", 0), graph, undefined, false, {}, 100)
-    }
-    assert.ok(Object.keys(graph).length <= 100)
-    assert.ok(graph.written, "the newest soul is kept")
+    await Ham.mix(change("updated", 5000), graph, false, {})
+    await Ham.mix(change("other", 1000), graph, false, {})
+    // A newer state on the older soul makes it the newest.
+    await Ham.mix(change("updated", 0), graph, false, {})
+
+    trimGraph(graph, new Set())
+    assert.ok(graph.updated)
+    assert.equal(graph.other, undefined)
   })
 })
 
@@ -79,7 +67,7 @@ describe("Ham.mix souls and keys named after Object.prototype properties", () =>
     const before = Object.getOwnPropertyNames(Object.prototype)
     const change = message(Date.now() - 1000)
     assert.ok(Object.hasOwn(change, "__proto__"), "the message has the soul")
-    await Ham.mix(change, graph, undefined, false, Object.create(null))
+    await Ham.mix(change, graph, false, Object.create(null))
     assert.equal(graph.constructor.toString, "kept")
     assert.equal(graph.node.constructor, "kept")
     assert.equal(graph.node.valueOf, "kept")

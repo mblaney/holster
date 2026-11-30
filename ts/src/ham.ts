@@ -15,9 +15,6 @@ import type {
   Timestamp,
 } from "./schemas.ts"
 
-// Maximum number of souls to keep in memory
-const MAX_GRAPH_SIZE = 10000
-
 /**
  * Compare incoming state with current state to determine which value wins
  * @param state - Incoming timestamp
@@ -67,10 +64,8 @@ const Ham = (
 Ham.mix = async (
   change: Graph,
   graph: Graph,
-  hasNode: Set<string> | undefined,
   secure: boolean,
   listen: ListenMap,
-  maxGraphSize = MAX_GRAPH_SIZE,
   legacy = true,
 ): Promise<HamMixResult> => {
   if (!utils.obj.is(change)) {
@@ -93,7 +88,6 @@ Ham.mix = async (
   // property signatures, by soul, so their owner can sign them again.
   const legacyKeys: Record<string, string[]> = Object.create(null)
   let wait = 0
-  let added = 0 // Souls added to the graph by this call
 
   for (const soul of Object.keys(change)) {
     const node = change[soul]
@@ -203,7 +197,6 @@ Ham.mix = async (
           }
           if (!current) {
             graph[soul] = {_: {"#": soul, ">": {}, s: {}}} as GraphNode
-            added++
           }
           graph[soul]![key] = now[soul]![key] = value
           graph[soul]!._[">"][key] = now[soul]!._[">"][key] = state
@@ -230,58 +223,26 @@ Ham.mix = async (
     }
   }
 
-  limitGraph(graph, hasNode, maxGraphSize, added)
   return {now, defer, wait, listeners, legacy: legacyKeys}
 }
 
-// Counting every soul in the graph on every call was most of the time a
-// write took, so each graph's size is remembered from its last count, plus
-// the souls Ham.mix has added since.
-const graphSizes = new WeakMap<
-  Graph,
-  {size: number; added: number; calls: number}
->()
-// wire.ts also adds souls it reads from the store, which aren't counted
-// above, so the graph is counted again after this many calls regardless.
-const RECOUNT_CALLS = 1000
-
-// Removes the graph's oldest souls once it's over maxGraphSize, down to 90%
-// of it, so the souls are only sorted every few hundred new ones rather
-// than on every write.
-function limitGraph(
-  graph: Graph,
-  hasNode: Set<string> | undefined,
-  maxGraphSize: number,
-  added: number,
-): void {
-  const known = graphSizes.get(graph) ?? {size: 0, added: 0, calls: 0}
-  graphSizes.set(graph, known)
-  known.added += added
-  known.calls++
-  if (known.size + known.added <= maxGraphSize && known.calls < RECOUNT_CALLS) {
-    return
-  }
-
+// Removes the older half of the graph's souls, by their newest state, for
+// wire.ts to free memory. Removed souls are read from the store again when
+// they're next needed. Returns how many were removed.
+export function trimGraph(graph: Graph, hasNode: Set<string>): number {
   const souls = Object.keys(graph)
-  known.size = souls.length
-  known.added = 0
-  known.calls = 0
-  if (souls.length <= maxGraphSize) return
-
-  const soulsByAge = souls
     .map(soul => {
       const states = graph[soul]!._ && graph[soul]!._[">"]
       const maxState = states ? Math.max(...Object.values(states)) : 0
       return {soul, maxState}
     })
     .sort((a, b) => a.maxState - b.maxState)
-  const keep = Math.floor(maxGraphSize * 0.9)
-  const remove = soulsByAge.slice(0, souls.length - keep)
-  remove.forEach(({soul}) => {
+  const remove = souls.slice(0, Math.floor(souls.length / 2))
+  for (const {soul} of remove) {
     delete graph[soul]
-    if (hasNode) hasNode.delete(soul)
-  })
-  known.size = keep
+    hasNode.delete(soul)
+  }
+  return remove.length
 }
 
 export default Ham

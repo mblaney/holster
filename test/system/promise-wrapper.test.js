@@ -8,14 +8,14 @@ describe("system - promise wrapped calls", () => {
   const wss = new Server("ws://localhost:9004")
   const holster = Holster({file: "test/system/promise-wrapper", wss: wss})
 
-  test("promise wrapped get returns null for missing key", async t => {
+  test("promise wrapped get returns null for missing key", async () => {
     const data = await new Promise(res => {
       holster.get("missing", res)
     })
     assert.equal(data, null)
   })
 
-  test("promise wrapped get returns data for existing key", async t => {
+  test("promise wrapped get returns data for existing key", async () => {
     await new Promise(res => {
       holster.get("key").put({value: "test"}, res)
     })
@@ -27,7 +27,7 @@ describe("system - promise wrapped calls", () => {
     assert.equal(data.value, "test")
   })
 
-  test("promise wrapped next returns null for missing nested key", async t => {
+  test("promise wrapped next returns null for missing nested key", async () => {
     const data = await new Promise(res => {
       holster.get("key1").next("missing", res)
     })

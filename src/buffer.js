@@ -378,11 +378,12 @@ Object.assign(SafeBuffer, {
       case "latin1":
         return string.length
 
-      case "base64":
+      case "base64": {
         const clean = string.replace(/\s/g, "")
         return (
           Math.floor((clean.length * 3) / 4) - (clean.match(/=/g) || []).length
         )
+      }
 
       case "hex":
         return Math.floor(string.replace(/\s/g, "").length / 2)

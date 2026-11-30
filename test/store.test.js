@@ -365,6 +365,7 @@ describe("store file names", () => {
   test("encode and decode names", () => {
     for (const name of [...souls, "!", "100%", "a%2Fb", "x.", "x ", "a<b>"]) {
       const encoded = encodeName(name)
+      // eslint-disable-next-line no-control-regex
       assert.ok(!/[/\\\x00-\x1F]/.test(encoded), `${name} is encoded`)
       assert.ok(encoded !== "." && encoded !== "..", `${name} is encoded`)
       assert.equal(decodeName(encoded), name)

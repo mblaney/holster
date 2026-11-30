@@ -1,6 +1,6 @@
 {
   "name": "@mblaney/holster",
-  "version": "3.0.1",
+  "version": "3.1.0",
   "description": "Holster is a service that allows synchronising data between devices using Node, Deno, Bun or the browser.",
   "type": "module",
   "main": "src/holster.js",
@@ -15,7 +15,8 @@
     "type-check": "tsc -p tsconfig.json",
     "type-check:tests": "tsc -p tsconfig.test.json",
     "bench": "node bench/run.js",
-    "bench:short": "node bench/run.js --preset short"
+    "bench:short": "node bench/run.js --preset short",
+    "lint": "eslint ."
   },
   "bin": {
     "holster-user-storage": "utils/user-storage.js"
@@ -35,10 +36,13 @@
     "zod": "^4.1.13"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^24.10.1",
     "@types/ws": "^8.18.1",
     "esbuild": "0.25.3",
+    "eslint": "^9.39.5",
     "express": "^5.1.0",
+    "globals": "^17.14.0",
     "mock-socket": "^9.3.1",
     "prettier": "^3.4.2",
     "tsx": "^4.0.0",

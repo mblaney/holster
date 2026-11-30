@@ -535,6 +535,60 @@ describe("wire", () => {
     }
   })
 
+  describe("checks for updates with a fingerprint", () => {
+    const node = {
+      _: {"#": "fp_soul", ">": {title: 10, image: 10}},
+      title: "Title",
+      image: "base64 data",
+    }
+
+    // Sends gets to a relay holding node, and resolves with the ids of the
+    // ones it answered.
+    const answered = (port, gets) =>
+      new Promise(resolve => {
+        const wss = new Server(`ws://localhost:${port}`)
+        const relay = Wire({file: `test/fp-wire-${port}`, wss})
+        const asker = new WebSocket(`ws://localhost:${port}`)
+        const replies = []
+        asker.onmessage = m => replies.push(JSON.parse(m.data)["@"])
+        asker.onopen = () => {
+          relay.put({fp_soul: node}, () => {
+            for (const [id, get] of Object.entries(gets)) {
+              asker.send(JSON.stringify({"#": id, get}))
+            }
+            setTimeout(() => {
+              wss.stop()
+              fs.rmSync(`test/fp-wire-${port}`, {recursive: true, force: true})
+              resolve(Object.keys(gets).filter(id => replies.includes(id)))
+            }, 200)
+          })
+        }
+      })
+
+    test("doesn't send a node back when the copy is unchanged", async () => {
+      const same = await SEA.fingerprint(node, {"#": "fp_soul"})
+      const title = await SEA.fingerprint(node, {"#": "fp_soul", ".": "title"})
+      const result = await answered(1252, {
+        whole: {"#": "fp_soul", "=": same},
+        property: {"#": "fp_soul", ".": "title", "=": title},
+        without: {"#": "fp_soul"},
+      })
+      assert.deepEqual(result, ["without"])
+    })
+
+    test("sends the node when the copy differs", async () => {
+      const changed = {...node, title: "Old title"}
+      // A property written with an older state reached the relay after the
+      // copy was made, so the copy doesn't have it at all.
+      const missing = {_: {"#": "fp_soul", ">": {title: 10}}, title: "Title"}
+      const result = await answered(1253, {
+        changed: {"#": "fp_soul", "=": await SEA.fingerprint(changed)},
+        missing: {"#": "fp_soul", "=": await SEA.fingerprint(missing)},
+      })
+      assert.deepEqual(result, ["changed", "missing"])
+    })
+  })
+
   test("cleanup", (t, done) => {
     // Timeout to let extra wire sends finish before tests end.
     setTimeout(() => {

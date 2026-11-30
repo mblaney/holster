@@ -7,8 +7,8 @@ import SEA from "../src/sea.js"
 // are strings of alphanumeric characters and underscores (regex: \w), as well
 // as dashes. The x and y values of public keys are joined by a full stop, so
 // these conditions match the following two regular expressions:
-const pubRegex = /^(\w|\-)+\.(\w|\-)+$/
-const privRegex = /^(\w|\-)+$/
+const pubRegex = /^(\w|-)+\.(\w|-)+$/
+const privRegex = /^(\w|-)+$/
 
 describe("SEA", () => {
   test("pair await", (t, done) => {
@@ -298,5 +298,43 @@ describe("SEA", () => {
 
   test("verifyTimestamp with an invalid public key", async () => {
     assert.equal(await SEA.verifyTimestamp(1, "AAAA", "not a key"), false)
+  })
+
+  describe("fingerprint", () => {
+    const node = {
+      _: {"#": "soul", ">": {title: 10, image: 10}},
+      title: "Title",
+      image: "data",
+    }
+
+    test("doesn't depend on property order or signatures", async () => {
+      const reordered = {
+        _: {"#": "soul", ">": {image: 10, title: 10}, s: {title: "sig"}},
+        image: "data",
+        title: "Title",
+      }
+      assert.equal(
+        await SEA.fingerprint(reordered),
+        await SEA.fingerprint(node),
+      )
+    })
+
+    test("changes with a state or value, and only uses selected properties", async () => {
+      const whole = await SEA.fingerprint(node)
+      const newer = {...node, _: {"#": "soul", ">": {title: 11, image: 10}}}
+      assert.notEqual(await SEA.fingerprint(newer), whole)
+      assert.notEqual(await SEA.fingerprint({...node, title: "Other"}), whole)
+      assert.equal(
+        await SEA.fingerprint(node, {".": "image"}),
+        await SEA.fingerprint(newer, {".": "image"}),
+      )
+    })
+
+    test("callback", (t, done) => {
+      SEA.fingerprint(node, {"#": "soul"}, fingerprint => {
+        assert.equal(typeof fingerprint, "string")
+        done()
+      })
+    })
   })
 })

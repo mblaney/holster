@@ -5,7 +5,8 @@
 
 import Dup from "./dup.ts"
 import Get from "./get.ts"
-import Ham from "./ham.ts"
+import Ham, {trimGraph} from "./ham.ts"
+import SEA from "./sea.ts"
 import Store from "./store.ts"
 import * as utils from "./utils.ts"
 import type {
@@ -35,6 +36,14 @@ const isNode = typeof process !== "undefined" && process.versions?.node != null
 // Dynamic import for Node.js ws module - won't execute in browser/service worker
 const wsModule = isNode ? await import("ws") : undefined
 const fs = isNode ? await import(/*webpackIgnore: true*/ "node:fs") : undefined
+const os = isNode ? await import(/*webpackIgnore: true*/ "node:os") : undefined
+const v8 = isNode ? await import(/*webpackIgnore: true*/ "node:v8") : undefined
+
+// How often memory is checked, at most, as reads and writes happen.
+const MEMORY_CHECK_INTERVAL = 30000
+// V8 runs out of memory before the heap reaches its limit, at around 90%,
+// so memory is freed well before that.
+const HEAP_THRESHOLD = 0.75
 
 if (typeof globalThis.WebSocket === "undefined" && wsModule) {
   globalThis.WebSocket = wsModule.WebSocket as unknown as typeof WebSocket
@@ -59,7 +68,7 @@ const createRateLimiter = (isTestEnv: boolean) => {
 
   const cleanup = (): void => {
     const now = Date.now()
-    for (const [_clientId, data] of Array.from(clients.entries())) {
+    for (const data of Array.from(clients.values())) {
       if (now - data.lastCleanup > windowMs) {
         data.requests = []
         data.lastCleanup = now
@@ -247,6 +256,36 @@ const Wire = (opt: HolsterOptions): WireAPI => {
 
   const pendingReferences = new Set<string>()
   const hasNode = new Set<string>()
+
+  // Memory is only checked in Node, since a server's memory is limited and a
+  // browser's isn't. When the heap nears V8's limit, or the machine runs low
+  // on available memory, the store's cache is dropped along with the older
+  // half of the graph.
+  let lastMemoryCheck = 0
+  const checkMemory = (): void => {
+    if (!isNode || !os || !v8) return
+
+    const now = Date.now()
+    if (now - lastMemoryCheck < MEMORY_CHECK_INTERVAL) return
+
+    lastMemoryCheck = now
+    const heap = v8.getHeapStatistics()
+    // A runtime that doesn't report a heap limit relies on available memory.
+    const heapHigh =
+      heap.heap_size_limit > 0 &&
+      heap.used_heap_size > heap.heap_size_limit * HEAP_THRESHOLD
+    const available = process.availableMemory?.() ?? os.freemem()
+    const memoryLow = available < os.totalmem() * 0.1
+    if (!heapHigh && !memoryLow) return
+
+    store.clearCache()
+    const removed = trimGraph(graph, hasNode)
+    const reason = heapHigh ? "Heap near its limit" : "Available memory low"
+    console.log(
+      `[HOLSTER-MEMORY] ${reason}: cleared the store's cache and removed ${removed} souls from the graph`,
+    )
+  }
+
   const isServer =
     isNode && !!(options.wss || options.server || options.port != null)
   // Called with the properties a client has read that are still signed the
@@ -495,27 +534,31 @@ const Wire = (opt: HolsterOptions): WireAPI => {
     msg: {get: Lex; "#": string},
     send: (msg: string) => void,
   ): void => {
-    const ack = Get(msg.get, graph)
-    if (ack) {
+    const reply = async (ack?: Graph, err?: string | null): Promise<void> => {
+      // Nothing is sent when the requester's copy is unchanged.
+      const hash = msg.get["="]
+      const node = ack && ack[msg.get["#"]]
+      if (hash && node && (await SEA.fingerprint(node, msg.get)) === hash) {
+        return
+      }
+
       send(
         JSON.stringify({
           "#": dup.track(utils.text.random(9)),
           "@": msg["#"],
           put: ack,
+          err: err,
         }),
       )
-    } else {
-      store.get(msg.get, (err, ack) => {
-        send(
-          JSON.stringify({
-            "#": dup.track(utils.text.random(9)),
-            "@": msg["#"],
-            put: ack,
-            err: err,
-          }),
-        )
-      })
     }
+
+    const ack = Get(msg.get, graph)
+    if (ack) {
+      reply(ack)
+      return
+    }
+
+    store.get(msg.get, (err, ack) => reply(ack, err))
   }
 
   const put = async (
@@ -537,12 +580,11 @@ const Wire = (opt: HolsterOptions): WireAPI => {
     const update = await Ham.mix(
       msg.put,
       graph,
-      hasNode,
       options.secure || false,
       listen,
-      options.maxGraphSize,
       !isServer,
     )
+    checkMemory()
     if (onLegacy && Object.keys(update.legacy).length !== 0) {
       // Each value is the one the graph now has for its key.
       const legacy: LegacyData = {}
@@ -626,6 +668,10 @@ const Wire = (opt: HolsterOptions): WireAPI => {
   ): void => {
     if (!cb) return
 
+    // Checked before reading, since souls read from the store can be old
+    // enough to be trimmed straight away.
+    checkMemory()
+
     const opts = _opt || {}
     const fast = opts.fast || (!lex["."] && hasNode.has(lex["#"]))
     const ack = Get(lex, graph, fast)
@@ -634,6 +680,21 @@ const Wire = (opt: HolsterOptions): WireAPI => {
       "#": dup.track(track),
       get: lex,
     })
+
+    // Asks peers for anything newer than the local copy, which was already
+    // used to answer, so nothing waits on the reply. The fingerprint lets a
+    // relay skip the reply when the copy is unchanged.
+    const checkForUpdates = async (node: GraphNode): Promise<void> => {
+      // api.get marks the soul to be stored when a reply arrives, but there's
+      // no reply when the copy is unchanged. The soul is already in the graph,
+      // so a reply is stored without it.
+      pendingReferences.delete(lex["#"])
+      const hash = await SEA.fingerprint(node, lex)
+      const sent = send(
+        JSON.stringify({"#": dup.track(track), get: {...lex, "=": hash}}),
+      )
+      if (sent && sent.err) console.log(sent.err)
+    }
 
     if (ack) {
       // Put requests only need a local answer - skip the wire round-trip
@@ -644,14 +705,10 @@ const Wire = (opt: HolsterOptions): WireAPI => {
       // hasNode above), and since its own reply re-enters put() and calls
       // check() again, this becomes a self-sustaining loop: a get every
       // ~recentCheckTTL, forever, per soul, for every soul ever fetched.
-      // Client: send request on the wire to check for updates, since it may
-      // have missed puts while disconnected.
+      // Client: check for updates on the wire, since it may have missed puts
+      // while disconnected.
       if (!isNode && !opts.put && shouldCheck(lex)) {
-        const sendResult = send(request)
-        if (sendResult && sendResult.err) {
-          cb({err: sendResult.err})
-          return
-        }
+        checkForUpdates(ack[lex["#"]]!)
       }
       cb({put: ack})
       return
@@ -703,11 +760,7 @@ const Wire = (opt: HolsterOptions): WireAPI => {
       if (hasProperty) {
         // Public keys are immutable once written - never need a wire check.
         if (!isNode && lex["."] !== utils.userPublicKey && shouldCheck(lex)) {
-          const sendResult = send(request)
-          if (sendResult && sendResult.err) {
-            cb({err: sendResult.err})
-            return
-          }
+          checkForUpdates(node)
         }
         cb(err ? {put: ack, err: err} : {put: ack})
         return
@@ -770,12 +823,11 @@ const Wire = (opt: HolsterOptions): WireAPI => {
         const update = await Ham.mix(
           data,
           graph,
-          hasNode,
           options.secure || false,
           listen,
-          options.maxGraphSize,
           !isServer,
         )
+        checkMemory()
         if (Object.keys(update.now).length === 0) {
           if (cb) cb(null)
           return
@@ -806,9 +858,9 @@ const Wire = (opt: HolsterOptions): WireAPI => {
           }
         }
 
-        for (const [_soul, node] of Object.entries(update.now)) {
+        for (const node of Object.values(update.now)) {
           if (utils.obj.is(node)) {
-            for (const [_key, value] of Object.entries(node)) {
+            for (const value of Object.values(node)) {
               const soulId = utils.rel.is(value as GraphValue)
               if (soulId) {
                 pendingReferences.add(soulId)

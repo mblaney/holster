@@ -20,6 +20,7 @@ const hex = c =>
   "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")
 const encodeName = name => {
   if (name === "." || name === "..") return name.replace(/\./g, hex)
+  // eslint-disable-next-line no-control-regex
   return name.replace(/[%/\\<>:"|?*\x00-\x1F\x7F]/g, hex).replace(/[. ]$/, hex)
 }
 // Radisk compares file names with keys, so list gives them back decoded.
@@ -220,6 +221,7 @@ const Store = opt => {
   const radisk = Radisk(opt)
 
   return {
+    clearCache: radisk.clearCache,
     get: (lex, cb) => {
       if (!lex || !utils.obj.is(lex)) {
         cb("lex required")
