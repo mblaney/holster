@@ -25,18 +25,11 @@ const Radisk = opt => {
   // Pending reads queue to avoid duplicate reads for the same key
   const pendingReads = new Map()
 
-  // Memory monitoring and cleanup
-  let lastMemoryCheck = 0
-  const MEMORY_CHECK_INTERVAL = 30000 // Check every 30 seconds
-  const HEAP_WARNING_THRESHOLD = 0.8 // Warn at 80% of max heap size
-  const HEAP_CLEANUP_THRESHOLD = 0.9 // Clean cache at 90% of max heap size
-
   if (!opt) opt = {}
   if (!opt.log) opt.log = console.log
   if (!opt.batch) opt.batch = 10000 // Most writes to batch before flushing
   if (!opt.write) opt.write = 1 // Wait time before write in milliseconds
   if (!opt.size) opt.size = 1024 * 1024 // File size on disk, default 1MB
-  if (!opt.memoryLimit) opt.memoryLimit = 500 // Memory limit in MB
   if (typeof opt.cache === "undefined") opt.cache = true // Used in tests
 
   if (!opt.store) {
@@ -56,39 +49,6 @@ const Radisk = opt => {
   if (!opt.store.list) {
     opt.log("Radisk needs a streaming `store.list` interface with `(cb)`")
     return
-  }
-
-  // Memory monitoring and cache cleanup
-  const checkMemoryUsage = () => {
-    if (typeof process === "undefined" || !process.memoryUsage) return
-
-    const now = Date.now()
-    if (now - lastMemoryCheck < MEMORY_CHECK_INTERVAL) return
-    lastMemoryCheck = now
-
-    const memUsage = process.memoryUsage()
-    const heapUsed = memUsage.heapUsed
-    const heapTotal = memUsage.heapTotal
-    const maxHeapSize = opt.memoryLimit * 1024 * 1024
-    const heapUsageRatio = heapUsed / maxHeapSize
-
-    if (heapUsageRatio > HEAP_CLEANUP_THRESHOLD) {
-      const cacheSize = cache.size
-      console.log(
-        `[RADISK-MEMORY] High memory usage: ${Math.round(heapUsageRatio * 100)}% of heap limit. Clearing ${cacheSize} cached files.`,
-      )
-      cache.clear()
-      // Force garbage collection if available
-      if (global.gc) {
-        global.gc()
-      }
-      // Reset timer to avoid immediate re-check until GC has time to work
-      lastMemoryCheck = now + MEMORY_CHECK_INTERVAL
-    } else if (heapUsageRatio > HEAP_WARNING_THRESHOLD) {
-      console.log(
-        `[RADISK-MEMORY] Memory warning: ${Math.round(heapUsageRatio * 100)}% of heap limit used. Cache size: ${cache.size} files.`,
-      )
-    }
   }
 
   // Any and all storage adapters should:
@@ -142,8 +102,6 @@ const Radisk = opt => {
 
     // Otherwise store the value provided.
     radisk.batch(key, value)
-    // Check memory usage after writing to in-memory radix tree
-    checkMemoryUsage()
     if (cb) {
       radisk.batch.acks.push(cb)
     }
@@ -444,10 +402,7 @@ const Radisk = opt => {
         // installed its own authoritative, freshly-merged entry - see
         // save.mix's own matching change). Only populate the cache when
         // nothing beat this read to it.
-        if (disk && opt.cache && !cache.has(file)) {
-          cache.set(file, disk)
-          checkMemoryUsage()
-        }
+        if (disk && opt.cache && !cache.has(file)) cache.set(file, disk)
         cb(err, disk ? disk(key) : u)
       })
     }
@@ -536,6 +491,9 @@ const Radisk = opt => {
     }
     opt.store.get(file, parse.read)
   }
+
+  // Drops the parsed files kept in memory, for wire.js to free memory.
+  radisk.clearCache = () => cache.clear()
 
   return radisk
 }

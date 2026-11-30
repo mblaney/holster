@@ -50,6 +50,7 @@ export interface RadiskInterface extends RadixFunction {
     more?: boolean
   }
   save: (rad: RadixFunction, cb: (err?: string | null) => void) => void
+  clearCache: () => void
   write: (
     file: string,
     rad: RadixFunction,
@@ -87,17 +88,11 @@ const Radisk = (opt: RadiskOptions) => {
     >
   >()
 
-  let lastMemoryCheck = 0
-  const MEMORY_CHECK_INTERVAL = 30000
-  const HEAP_WARNING_THRESHOLD = 0.8
-  const HEAP_CLEANUP_THRESHOLD = 0.9
-
   const options = {
     log: opt.log || console.log,
     batch: opt.batch || 10000,
     write: opt.write || 1,
     size: opt.size || 1024 * 1024,
-    memoryLimit: opt.memoryLimit || 500,
     cache: opt.cache !== undefined ? opt.cache : true,
     store: opt.store,
   }
@@ -123,35 +118,6 @@ const Radisk = (opt: RadiskOptions) => {
 
   // After validation, store is guaranteed to be defined
   const store = options.store
-
-  const checkMemoryUsage = (): void => {
-    if (typeof process === "undefined" || !process.memoryUsage) return
-
-    const now = Date.now()
-    if (now - lastMemoryCheck < MEMORY_CHECK_INTERVAL) return
-    lastMemoryCheck = now
-
-    const memUsage = process.memoryUsage()
-    const heapUsed = memUsage.heapUsed
-    const maxHeapSize = options.memoryLimit * 1024 * 1024
-    const heapUsageRatio = heapUsed / maxHeapSize
-
-    if (heapUsageRatio > HEAP_CLEANUP_THRESHOLD) {
-      const cacheSize = cache.size
-      console.log(
-        `[RADISK-MEMORY] High memory usage: ${Math.round(heapUsageRatio * 100)}% of heap limit. Clearing ${cacheSize} cached files.`,
-      )
-      cache.clear()
-      if ((global as {gc?: () => void}).gc) {
-        ;(global as {gc: () => void}).gc()
-      }
-      lastMemoryCheck = now + MEMORY_CHECK_INTERVAL
-    } else if (heapUsageRatio > HEAP_WARNING_THRESHOLD) {
-      console.log(
-        `[RADISK-MEMORY] Memory warning: ${Math.round(heapUsageRatio * 100)}% of heap limit used. Cache size: ${cache.size} files.`,
-      )
-    }
-  }
 
   const radisk = ((
     key?: string,
@@ -202,7 +168,6 @@ const Radisk = (opt: RadiskOptions) => {
     }
 
     radisk.batch(key, value as EncodedValue)
-    checkMemoryUsage()
     if (cb) {
       radisk.batch.acks.push(cb)
     }
@@ -487,10 +452,7 @@ const Radisk = (opt: RadiskOptions) => {
         // installed its own authoritative, freshly-merged entry - see
         // save.mix's own matching change). Only populate the cache when
         // nothing beat this read to it.
-        if (disk && options.cache && !cache.has(file)) {
-          cache.set(file, disk)
-          checkMemoryUsage()
-        }
+        if (disk && options.cache && !cache.has(file)) cache.set(file, disk)
         cb(
           err,
           disk
@@ -588,6 +550,9 @@ const Radisk = (opt: RadiskOptions) => {
     }
     store.get(file, parse.read)
   }
+
+  // Drops the parsed files kept in memory, for wire.ts to free memory.
+  radisk.clearCache = () => cache.clear()
 
   // TypeScript can't verify all properties are added dynamically, but they are at runtime
   return radisk as unknown as RadiskInterface

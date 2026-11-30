@@ -60,6 +60,6 @@ const keyToJwk = key => {
     .toString("base64")
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
-    .replace(/\=/g, "")
+    .replace(/=/g, "")
   return {kty: "oct", k: k, ext: false, alg: "A256GCM"}
 }

@@ -3,7 +3,7 @@
  * Cryptographic functions for signing, verification, encryption, and decryption
  */
 
-import {graph, userPublicKey, userSignature} from "./utils.ts"
+import {graph, match, userPublicKey, userSignature} from "./utils.ts"
 import * as utils from "./sea-utils.ts"
 import SafeBuffer from "./buffer.ts"
 import type {
@@ -13,6 +13,7 @@ import type {
   Graph,
   GraphNode,
   GraphValue,
+  Lex,
 } from "./schemas.ts"
 
 type Callback<T> = (result: T) => void
@@ -187,7 +188,7 @@ const SEA = {
       const dec = utils.parse(new TextDecoder("utf8").decode(ct))
       if (cb) cb(dec)
       return dec
-    } catch (err) {
+    } catch {
       // An error will be thrown if the wrong key is used
       if (cb) cb(null)
       return null
@@ -457,6 +458,32 @@ const SEA = {
     // Use "pair" format so that secret can be used as epriv by encrypt
     if (cb) cb({epriv: derived})
     return {epriv: derived}
+  },
+
+  // Fingerprints the properties of node that lex selects. A peer checking for
+  // updates sends it as "=" in its get request, and a relay with the same copy
+  // doesn't reply, or passes it on with the request. Anything else that makes
+  // a fingerprint has to make exactly the same hash, otherwise the copies
+  // never match and the node is always sent:
+  // - the properties are those lex["."] matches, not including "_"
+  // - they're sorted by name, in Array.prototype.sort's default order
+  // - each becomes [name, state, value], with the state from node._[">"] and
+  //   the value as stored, so a link stays as {"#": soul}
+  // - the array is JSON.stringify'd, hashed with SHA-256 and base64 encoded
+  // Signatures aren't included, since they change along with the state.
+  fingerprint: async (
+    node: GraphNode,
+    lex?: Partial<Lex>,
+    cb?: Callback<string>,
+  ): Promise<string> => {
+    const keys = Object.keys(node)
+      .filter(key => key !== "_" && match(lex && lex["."], key))
+      .sort()
+    const properties = keys.map(key => [key, node._[">"][key], node[key]])
+    const hash = await utils.sha256(JSON.stringify(properties))
+    const fingerprint = hash.toString("base64")
+    if (cb) cb(fingerprint)
+    return fingerprint
   },
 }
 

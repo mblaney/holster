@@ -1,9 +1,6 @@
 import * as utils from "./utils.js"
 import SEA from "./sea.js"
 
-// Maximum number of souls to keep in memory
-const MAX_GRAPH_SIZE = 10000
-
 // state and value are the incoming changes.
 // currentState and currentValue are the current graph data.
 const Ham = (state, currentState, value, currentValue, signed = false) => {
@@ -35,15 +32,7 @@ const Ham = (state, currentState, value, currentValue, signed = false) => {
   return {incoming: true}
 }
 
-Ham.mix = async (
-  change,
-  graph,
-  hasNode,
-  secure,
-  listen,
-  maxGraphSize = MAX_GRAPH_SIZE,
-  legacy = true,
-) => {
+Ham.mix = async (change, graph, secure, listen, legacy = true) => {
   if (!utils.obj.is(change)) {
     throw new TypeError("change must be an object")
   }
@@ -64,13 +53,11 @@ Ham.mix = async (
   // property signatures, by soul, so their owner can sign them again.
   const legacyKeys = Object.create(null)
   let wait = 0
-  let added = 0 // Souls added to the graph by this call
 
   for (const soul of Object.keys(change)) {
     const node = change[soul]
     let updated = false
     let alias = false
-    let nodeWait = 0
     let verify = secure
 
     // __proto__ can't be stored as a soul or key in a plain object.
@@ -147,7 +134,7 @@ Ham.mix = async (
         if (skew > 86400000) continue
 
         // Wait the shortest difference before trying the updates again.
-        if (wait === 0 || skew < wait) wait = nodeWait = skew
+        if (wait === 0 || skew < wait) wait = skew
         const sig = utils.obj.own(node._.s, key)
         if (!defer[soul]) {
           defer[soul] = {_: {"#": soul, ">": {}, s: {}}}
@@ -171,10 +158,7 @@ Ham.mix = async (
           if (!now[soul]) {
             now[soul] = {_: {"#": soul, ">": {}, s: {}}}
           }
-          if (!current) {
-            graph[soul] = {_: {"#": soul, ">": {}, s: {}}}
-            added++
-          }
+          if (!current) graph[soul] = {_: {"#": soul, ">": {}, s: {}}}
           graph[soul][key] = now[soul][key] = value
           graph[soul]._[">"][key] = now[soul]._[">"][key] = state
           const sig = utils.obj.own(node._.s, key)
@@ -202,51 +186,26 @@ Ham.mix = async (
     }
   }
 
-  limitGraph(graph, hasNode, maxGraphSize, added)
   return {now, defer, wait, listeners, legacy: legacyKeys}
 }
 
-// Counting every soul in the graph on every call was most of the time a
-// write took, so each graph's size is remembered from its last count, plus
-// the souls Ham.mix has added since.
-const graphSizes = new WeakMap()
-// wire.js also adds souls it reads from the store, which aren't counted
-// above, so the graph is counted again after this many calls regardless.
-const RECOUNT_CALLS = 1000
-
-// Removes the graph's oldest souls once it's over maxGraphSize, down to 90%
-// of it, so the souls are only sorted every few hundred new ones rather
-// than on every write.
-function limitGraph(graph, hasNode, maxGraphSize, added) {
-  const known = graphSizes.get(graph) ?? {size: 0, added: 0, calls: 0}
-  graphSizes.set(graph, known)
-  known.added += added
-  known.calls++
-  if (known.size + known.added <= maxGraphSize && known.calls < RECOUNT_CALLS) {
-    return
-  }
-
+// Removes the older half of the graph's souls, by their newest state, for
+// wire.js to free memory. Removed souls are read from the store again when
+// they're next needed. Returns how many were removed.
+export function trimGraph(graph, hasNode) {
   const souls = Object.keys(graph)
-  known.size = souls.length
-  known.added = 0
-  known.calls = 0
-  if (souls.length <= maxGraphSize) return
-
-  // Sort by oldest state timestamp and remove oldest entries
-  const soulsByAge = souls
     .map(soul => {
       const states = graph[soul]._ && graph[soul]._[">"]
       const maxState = states ? Math.max(...Object.values(states)) : 0
       return {soul, maxState}
     })
     .sort((a, b) => a.maxState - b.maxState)
-  const keep = Math.floor(maxGraphSize * 0.9)
-  const remove = soulsByAge.slice(0, souls.length - keep)
-  remove.forEach(({soul}) => {
+  const remove = souls.slice(0, Math.floor(souls.length / 2))
+  for (const {soul} of remove) {
     delete graph[soul]
-    if (hasNode) hasNode.delete(soul)
-  })
-  known.size = keep
+    hasNode.delete(soul)
+  }
+  return remove.length
 }
 
 export default Ham

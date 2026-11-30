@@ -1,7 +1,7 @@
 import * as utils from "./utils.js"
 import Wire from "./wire.js"
 import SEA from "./sea.js"
-import {userPublicKey, userSignature} from "./utils.js"
+import {userPublicKey} from "./utils.js"
 
 // PBKDF2 iterations for passwords, as OWASP recommends for SHA-256.
 const passwordIterations = 600000

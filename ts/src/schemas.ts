@@ -152,6 +152,9 @@ export type LexWithDot = LexFilter | {".": LexFilter}
 export const LexSchema = z.object({
   "#": SoulSchema,
   ".": LexFilterSchema.optional(),
+  // A fingerprint of the requester's copy, sent when checking for updates.
+  // See SEA.fingerprint in sea.ts.
+  "=": z.string().optional(),
 })
 export type Lex = z.infer<typeof LexSchema>
 
@@ -330,7 +333,6 @@ export const RadiskOptionsSchema = z.object({
   batch: z.number().optional(),
   write: z.number().optional(),
   size: z.number().optional(),
-  memoryLimit: z.number().optional(),
   cache: z.boolean().optional(),
   store: FileSystemInterfaceSchema.optional(),
 })
@@ -340,7 +342,6 @@ export interface RadiskOptions {
   batch?: number
   write?: number
   size?: number
-  memoryLimit?: number
   cache?: boolean
   store?: FileSystemInterface
 }
@@ -421,7 +422,6 @@ export const HolsterOptionsSchema = z
     maxQueueLength: z.number().optional(),
     userLimit: z.boolean().optional(),
     defaultLimit: z.number().optional(),
-    maxGraphSize: z.number().optional(),
   })
   .passthrough()
 export type HolsterOptions = z.infer<typeof HolsterOptionsSchema>
