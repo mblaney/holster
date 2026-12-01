@@ -403,6 +403,19 @@ describe("holster.put", () => {
     })
   })
 
+  // A put can store a rel without the node it points to, which shouldn't stop
+  // the rel being replaced.
+  test("put over a rel to a node that was never stored", async () => {
+    await holster.get("dangling").next("child").put({"#": "never-stored"})
+
+    await holster.get("dangling").next("child").put(null)
+    assert.equal(await holster.get("dangling").next("child"), null)
+
+    await holster.get("dangling").next("other").put({"#": "never-stored"})
+    await holster.get("dangling").next("other").put("value")
+    assert.equal(await holster.get("dangling").next("other"), "value")
+  })
+
   test("cleanup", (t, done) => {
     fs.rm("test/holster.put", {recursive: true, force: true}, err => {
       assert.equal(err, null)
