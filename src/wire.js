@@ -12,8 +12,9 @@ const fs = isNode ? await import(/*webpackIgnore: true*/ "node:fs") : undefined
 const os = isNode ? await import(/*webpackIgnore: true*/ "node:os") : undefined
 const v8 = isNode ? await import(/*webpackIgnore: true*/ "node:v8") : undefined
 
-// How often memory is checked, at most, as reads and writes happen.
-const MEMORY_CHECK_INTERVAL = 30000
+// How often memory is checked, at most, as reads and writes happen. Checking
+// is cheap, and a fast writer can fill the heap in a few seconds.
+const MEMORY_CHECK_INTERVAL = 1000
 // V8 runs out of memory before the heap reaches its limit, at around 90%,
 // so memory is freed well before that.
 const HEAP_THRESHOLD = 0.75

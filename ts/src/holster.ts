@@ -806,12 +806,10 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
                   return
                 }
 
-                if (!msg.put || !msg.put[id]) {
-                  _ack(`error ${id} not found`)
-                  return
-                }
-
-                for (const key of Object.keys(msg.put[id]!)) {
+                // A rel can point to a node that was never stored, which has
+                // nothing to null.
+                const target = msg.put?.[id] ?? {}
+                for (const key of Object.keys(target)) {
                   if (
                     key === "_" ||
                     key === utils.userPublicKey ||
