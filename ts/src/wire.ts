@@ -45,6 +45,9 @@ const MEMORY_CHECK_INTERVAL = 1000
 // V8 runs out of memory before the heap reaches its limit, at around 90%,
 // so memory is freed well before that.
 const HEAP_THRESHOLD = 0.75
+// A browser that stores data in IndexedDB drops what hasn't been read or
+// written for this long from memory, since it can be read back when needed.
+const IDLE_TIME = 60000
 
 if (typeof globalThis.WebSocket === "undefined" && wsModule) {
   globalThis.WebSocket = wsModule.WebSocket as unknown as typeof WebSocket
@@ -247,7 +250,11 @@ export interface WireAPI {
 export type LegacyData = Record<string, Record<string, GraphValue>>
 
 const Wire = (opt: HolsterOptions): WireAPI => {
-  const options = opt || {}
+  const options: HolsterOptions = {...opt}
+  // Browsers keep their data in IndexedDB unless indexedDB is false.
+  if (options.indexedDB === undefined) {
+    options.indexedDB = !isNode && typeof indexedDB !== "undefined"
+  }
   const dup = Dup()
   const store = Store(options as never)
   // Keyed by soul, so these have no prototype (see utils.obj.own).
@@ -257,19 +264,36 @@ const Wire = (opt: HolsterOptions): WireAPI => {
 
   const pendingReferences = new Set<string>()
   const hasNode = new Set<string>()
+  // When each soul in the graph was last read or written, so the ones used
+  // longest ago are removed first when memory is freed. Only souls in the
+  // graph are recorded, since trimGraph forgets them as they're removed.
+  const used = new Map<string, number>()
+  const use = (souls: string[]): void => {
+    const now = Date.now()
+    for (const soul of souls) {
+      if (graph[soul]) used.set(soul, now)
+    }
+  }
 
-  // Memory is only checked in Node, since a server's memory is limited and a
-  // browser's isn't. When the heap nears V8's limit, or the machine runs low
-  // on available memory, the store's cache is dropped along with the older
-  // half of the graph.
+  // A browser can't tell how much memory it has, so with IndexedDB it drops
+  // what's idle, and otherwise keeps everything, since there's no other copy.
+  // In Node, when the heap nears V8's limit, or the machine runs low on
+  // available memory, the half of the store's cache and of the graph used
+  // longest ago are dropped.
   let lastMemoryCheck = 0
   const checkMemory = (): void => {
-    if (!isNode || !os || !v8) return
-
     const now = Date.now()
     if (now - lastMemoryCheck < MEMORY_CHECK_INTERVAL) return
 
     lastMemoryCheck = now
+    if (!isNode || !os || !v8) {
+      if (!options.indexedDB) return
+
+      trimGraph(graph, hasNode, used, now - IDLE_TIME)
+      store.trimCache(now - IDLE_TIME)
+      return
+    }
+
     const heap = v8.getHeapStatistics()
     // A runtime that doesn't report a heap limit relies on available memory.
     const heapHigh =
@@ -279,11 +303,11 @@ const Wire = (opt: HolsterOptions): WireAPI => {
     const memoryLow = available < os.totalmem() * 0.1
     if (!heapHigh && !memoryLow) return
 
-    store.clearCache()
-    const removed = trimGraph(graph, hasNode)
+    store.trimCache()
+    const removed = trimGraph(graph, hasNode, used)
     const reason = heapHigh ? "Heap near its limit" : "Available memory low"
     console.log(
-      `[HOLSTER-MEMORY] ${reason}: cleared the store's cache and removed ${removed} souls from the graph`,
+      `[HOLSTER-MEMORY] ${reason}: trimmed the store's cache and removed ${removed} souls from the graph`,
     )
   }
 
@@ -553,6 +577,7 @@ const Wire = (opt: HolsterOptions): WireAPI => {
       )
     }
 
+    use([msg.get["#"]])
     const ack = Get(msg.get, graph)
     if (ack) {
       reply(ack)
@@ -585,6 +610,7 @@ const Wire = (opt: HolsterOptions): WireAPI => {
       listen,
       !isServer,
     )
+    use(Object.keys(update.now))
     checkMemory()
     if (onLegacy && Object.keys(update.legacy).length !== 0) {
       // Each value is the one the graph now has for its key.
@@ -669,9 +695,8 @@ const Wire = (opt: HolsterOptions): WireAPI => {
   ): void => {
     if (!cb) return
 
-    // Checked before reading, since souls read from the store can be old
-    // enough to be trimmed straight away.
     checkMemory()
+    use([lex["#"]])
 
     const opts = _opt || {}
     const fast = opts.fast || (!lex["."] && hasNode.has(lex["#"]))
@@ -746,6 +771,7 @@ const Wire = (opt: HolsterOptions): WireAPI => {
         }
         // Full-node fetch: the graph is now complete for this soul.
         if (!lex["."] && stored[lex["#"]]) hasNode.add(lex["#"])
+        use([lex["#"]])
       }
 
       // Answered from the graph rather than the raw store result: the merge
@@ -828,6 +854,7 @@ const Wire = (opt: HolsterOptions): WireAPI => {
           listen,
           !isServer,
         )
+        use(Object.keys(update.now))
         checkMemory()
         if (Object.keys(update.now).length === 0) {
           if (cb) cb(null)
@@ -1106,6 +1133,38 @@ const Wire = (opt: HolsterOptions): WireAPI => {
   let throttleUntil = 0
   let messageQueue: string[] = []
   let offlinePuts: string[] = []
+  // In a browser with IndexedDB, the souls written while offline are listed
+  // in localStorage. Their data is already in the store, so it can still be
+  // sent if the app restarts before it's back online. The list is cleared
+  // once every write made offline has been sent.
+  const offlineKey = "holster-offline-" + options.file
+  const keepOffline = !!options.indexedDB && typeof localStorage !== "undefined"
+  const unsent = new Set<string>()
+  let loadingOffline = 0
+  const offlineSouls = (): string[] => {
+    try {
+      return JSON.parse(localStorage.getItem(offlineKey) as string) ?? []
+    } catch {
+      return []
+    }
+  }
+  const listOffline = (souls: string[]): void => {
+    try {
+      const list = new Set([...offlineSouls(), ...souls])
+      localStorage.setItem(offlineKey, JSON.stringify([...list]))
+    } catch (err) {
+      console.log("error listing offline souls:", err)
+    }
+  }
+  const clearOffline = (): void => {
+    if (unsent.size > 0 || loadingOffline > 0) return
+
+    try {
+      localStorage.removeItem(offlineKey)
+    } catch (err) {
+      console.log("error clearing offline souls:", err)
+    }
+  }
   let queueProcessor: NodeJS.Timeout | null = null
   const maxQueueLength = options.maxQueueLength || 10000
 
@@ -1165,7 +1224,15 @@ const Wire = (opt: HolsterOptions): WireAPI => {
 
     // Hold offline PUTs separately so they don't block GET messages behind
     // them. They'll be flushed back to the front of the queue on reconnect.
-    if (!sent && msg.put) offlinePuts.push(data)
+    if (!sent && msg.put) {
+      offlinePuts.push(data)
+      if (keepOffline) {
+        unsent.add(data)
+        listOffline(Object.keys(msg.put))
+      }
+    } else if (sent && keepOffline && unsent.delete(data)) {
+      clearOffline()
+    }
 
     // A GET with no pending callback was already served from the local
     // store, so nothing is waiting for its response.
@@ -1258,15 +1325,40 @@ const Wire = (opt: HolsterOptions): WireAPI => {
     scheduleQueue(0)
   }
 
+  // Sends the stored data of souls written while offline the last time the
+  // app ran. Properties the relay already has are ignored.
+  if (keepOffline) {
+    for (const soul of offlineSouls()) {
+      loadingOffline++
+      store.get({"#": soul}, (_err, graph) => {
+        loadingOffline--
+        const node = graph && graph[soul]
+        if (!node) {
+          clearOffline()
+          return
+        }
+
+        const data = JSON.stringify({
+          "#": dup.track(utils.text.random(9)),
+          put: {[soul]: node},
+        })
+        unsent.add(data)
+        send(data)
+      })
+    }
+  }
+
   if (!(options.peers instanceof Array) || options.peers.length === 0) {
     options.peers = [`ws://localhost:${options.port || 8765}`]
   }
 
   options.peers.forEach((peer: string) => {
+    // Kept across attempts, so a client waits longer each time it fails to
+    // connect, and never stops trying.
+    const retryHandler = createRetryHandler(Infinity)
     const start = (): void => {
       let ws: WebSocket | null = new WebSocket(peer)
       peers.push(ws)
-      const retryHandler = createRetryHandler()
 
       ws.onclose = () => {
         if (ws && peers.indexOf(ws) !== -1) {

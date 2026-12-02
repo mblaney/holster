@@ -16,8 +16,14 @@ const record = String.fromCharCode(30)
 const Radisk = opt => {
   var u
 
-  // Multi-file cache for all parsed radix trees
+  // Multi-file cache for all parsed radix trees, and when each was last used.
   const cache = new Map()
+  const cacheUsed = new Map()
+  const useCache = (file, disk) => {
+    if (disk) cache.set(file, disk)
+    cacheUsed.set(file, Date.now())
+    return cache.get(file)
+  }
   // File listing cache to avoid repeated directory scans
   let fileListCache = null
   let fileListCacheTime = 0
@@ -199,7 +205,7 @@ const Radisk = opt => {
         save.start = u
         // Use cache if available, otherwise parse from disk
         if (cache.has(file)) {
-          const disk = cache.get(file)
+          const disk = useCache(file)
           Radix.map(rad, (value, key) => {
             if (key < start) return
 
@@ -245,7 +251,7 @@ const Radisk = opt => {
             // write, resolving after it) would otherwise be free to
             // populate the cache with stale, pre-write data - see
             // radisk.read's own matching change below.
-            if (opt.cache) cache.set(file, disk)
+            if (opt.cache) useCache(file, disk)
             radisk.write(file, disk, save.next)
           })
         }
@@ -392,7 +398,7 @@ const Radisk = opt => {
         return
       }
       if (opt.cache && cache.has(file)) {
-        return cb(u, cache.get(file)(key))
+        return cb(u, useCache(file)(key))
       }
       radisk.parse(file, (err, disk) => {
         if (err) opt.log(err)
@@ -402,7 +408,7 @@ const Radisk = opt => {
         // installed its own authoritative, freshly-merged entry - see
         // save.mix's own matching change). Only populate the cache when
         // nothing beat this read to it.
-        if (disk && opt.cache && !cache.has(file)) cache.set(file, disk)
+        if (disk && opt.cache && !cache.has(file)) useCache(file, disk)
         cb(err, disk ? disk(key) : u)
       })
     }
@@ -492,8 +498,22 @@ const Radisk = opt => {
     opt.store.get(file, parse.read)
   }
 
-  // Drops the parsed files kept in memory, for wire.js to free memory.
-  radisk.clearCache = () => cache.clear()
+  // Drops parsed files kept in memory, for wire.js to free memory. With
+  // before, files not used since then are dropped, otherwise the half used
+  // longest ago.
+  radisk.trimCache = before => {
+    let remove = [...cacheUsed]
+    if (before === undefined) {
+      remove.sort((a, b) => a[1] - b[1])
+      remove = remove.slice(0, Math.floor(remove.length / 2))
+    } else {
+      remove = remove.filter(([, time]) => time < before)
+    }
+    for (const [file] of remove) {
+      cache.delete(file)
+      cacheUsed.delete(file)
+    }
+  }
 
   return radisk
 }

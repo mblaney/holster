@@ -50,7 +50,7 @@ export interface RadiskInterface extends RadixFunction {
     more?: boolean
   }
   save: (rad: RadixFunction, cb: (err?: string | null) => void) => void
-  clearCache: () => void
+  trimCache: (before?: number) => void
   write: (
     file: string,
     rad: RadixFunction,
@@ -73,7 +73,14 @@ export interface RadiskInterface extends RadixFunction {
  * Create a Radisk instance with persistent storage
  */
 const Radisk = (opt: RadiskOptions) => {
+  // Multi-file cache for all parsed radix trees, and when each was last used.
   const cache = new Map<string, RadixFunction>()
+  const cacheUsed = new Map<string, number>()
+  const useCache = (file: string, disk?: RadixFunction): RadixFunction => {
+    if (disk) cache.set(file, disk)
+    cacheUsed.set(file, Date.now())
+    return cache.get(file)!
+  }
   let fileListCache: string[] | null = null
   let fileListCacheTime = 0
   const FILE_LIST_CACHE_TTL = 10000
@@ -256,7 +263,7 @@ const Radisk = (opt: RadiskOptions) => {
       mix: (file: string, start: string, end?: string): void => {
         save.start = undefined
         if (cache.has(file)) {
-          const disk = cache.get(file)!
+          const disk = useCache(file)
           Radix.map(rad, (value, key) => {
             if (key < start) return undefined
             // A key equal to the next file's name belongs in that file, as
@@ -290,7 +297,7 @@ const Radisk = (opt: RadiskOptions) => {
             // write, resolving after it) would otherwise be free to
             // populate the cache with stale, pre-write data - see
             // radisk.read's own matching change below.
-            if (options.cache) cache.set(file, disk!)
+            if (options.cache) useCache(file, disk!)
             radisk.write(file, disk!, save.next)
           })
         }
@@ -438,7 +445,7 @@ const Radisk = (opt: RadiskOptions) => {
       if (options.cache && cache.has(file)) {
         return cb(
           undefined,
-          cache.get(file)!(key) as
+          useCache(file)(key) as
             | EncodedValue
             | Record<string, EncodedValue>
             | undefined,
@@ -452,7 +459,7 @@ const Radisk = (opt: RadiskOptions) => {
         // installed its own authoritative, freshly-merged entry - see
         // save.mix's own matching change). Only populate the cache when
         // nothing beat this read to it.
-        if (disk && options.cache && !cache.has(file)) cache.set(file, disk)
+        if (disk && options.cache && !cache.has(file)) useCache(file, disk)
         cb(
           err,
           disk
@@ -551,8 +558,22 @@ const Radisk = (opt: RadiskOptions) => {
     store.get(file, parse.read)
   }
 
-  // Drops the parsed files kept in memory, for wire.ts to free memory.
-  radisk.clearCache = () => cache.clear()
+  // Drops parsed files kept in memory, for wire.ts to free memory. With
+  // before, files not used since then are dropped, otherwise the half used
+  // longest ago.
+  radisk.trimCache = (before?: number) => {
+    let remove = [...cacheUsed]
+    if (before === undefined) {
+      remove.sort((a, b) => a[1] - b[1])
+      remove = remove.slice(0, Math.floor(remove.length / 2))
+    } else {
+      remove = remove.filter(([, time]) => time < before)
+    }
+    for (const [file] of remove) {
+      cache.delete(file)
+      cacheUsed.delete(file)
+    }
+  }
 
   // TypeScript can't verify all properties are added dynamically, but they are at runtime
   return radisk as unknown as RadiskInterface

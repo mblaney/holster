@@ -189,21 +189,23 @@ Ham.mix = async (change, graph, secure, listen, legacy = true) => {
   return {now, defer, wait, listeners, legacy: legacyKeys}
 }
 
-// Removes the older half of the graph's souls, by their newest state, for
-// wire.js to free memory. Removed souls are read from the store again when
-// they're next needed. Returns how many were removed.
-export function trimGraph(graph, hasNode) {
-  const souls = Object.keys(graph)
-    .map(soul => {
-      const states = graph[soul]._ && graph[soul]._[">"]
-      const maxState = states ? Math.max(...Object.values(states)) : 0
-      return {soul, maxState}
-    })
-    .sort((a, b) => a.maxState - b.maxState)
-  const remove = souls.slice(0, Math.floor(souls.length / 2))
-  for (const {soul} of remove) {
+// Removes souls from the graph for wire.js to free memory, given when each
+// was last used. With before, souls not used since then are removed,
+// otherwise the half used longest ago. Removed souls are read from the store
+// again when they're next needed. Returns how many were removed.
+export function trimGraph(graph, hasNode, used, before) {
+  const lastUsed = soul => used.get(soul) ?? 0
+  let remove = Object.keys(graph)
+  if (before === undefined) {
+    remove.sort((a, b) => lastUsed(a) - lastUsed(b))
+    remove = remove.slice(0, Math.floor(remove.length / 2))
+  } else {
+    remove = remove.filter(soul => lastUsed(soul) < before)
+  }
+  for (const soul of remove) {
     delete graph[soul]
     hasNode.delete(soul)
+    used.delete(soul)
   }
   return remove.length
 }

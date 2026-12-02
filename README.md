@@ -6,11 +6,10 @@ end-to-end encryption, conflict resolution and cross-platform compatibility.
 🔐 Built-in encryption and user authentication\
 📴 Local-first with offline support
 
-Holster can store data locally - on the filesystem in Node.js, Deno or Bun,
-and in IndexedDB in the browser when the `indexedDB` option is set - so reads
-and writes keep working without a network connection. Writes made while
-offline are queued and automatically sent once a connection to the network is
-available.
+Holster stores data locally. In Node.js, Deno and Bun the filesystem is used,
+and in the browser IndexedDB is used by default. Reads and writes continue
+working without a network connection. Writes made while offline are queued and
+automatically sent once a connection to the network is available.
 
 A build version of Holster is also provided in the npm package using
 [esbuild](https://esbuild.github.io), to run in production.

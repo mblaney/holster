@@ -209,3 +209,85 @@ describe("radisk with cache", () => {
     })
   })
 })
+
+describe("radisk trimCache", () => {
+  const puts = {}
+  let gets = 0
+  const radisk = Radisk({
+    write: 1,
+    cache: true,
+    store: {
+      get: (file, cb) => {
+        gets++
+        cb(null, puts[file])
+      },
+      put: (file, data, cb) => {
+        puts[file] = data
+        cb(null)
+      },
+      list: cb => {
+        Object.keys(puts).sort().forEach(cb)
+        cb(null)
+      },
+    },
+  })
+  const read = key =>
+    new Promise(resolve => radisk(key, (err, v) => resolve(v)))
+
+  test("keeps files used since the time and drops the rest", async () => {
+    await new Promise(resolve => radisk("key", "value", resolve))
+    assert.equal(await read("key"), "value")
+    const before = gets
+
+    radisk.trimCache(Date.now() - 60000)
+    assert.equal(await read("key"), "value")
+    assert.equal(gets, before, "a recently used file stays cached")
+
+    radisk.trimCache(Date.now() + 1)
+    assert.equal(await read("key"), "value")
+    assert.equal(gets, before + 1, "a dropped file is read from the store")
+  })
+
+  test("without a time drops the half of the files used longest ago", async () => {
+    // A small file size splits these values across files.
+    const files = {}
+    const small = Radisk({
+      size: 30,
+      cache: true,
+      store: {
+        get: (file, cb) => {
+          gets++
+          cb(null, files[file])
+        },
+        put: (file, data, cb) => {
+          files[file] = data
+          cb(null)
+        },
+        list: cb => {
+          Object.keys(files).sort().forEach(cb)
+          cb(null)
+        },
+      },
+    })
+    const readSmall = key =>
+      new Promise(resolve => small(key, (err, v) => resolve(v)))
+    const keys = ["a", "b", "c", "d"]
+    for (const key of keys) {
+      await new Promise(resolve =>
+        small(key, "value " + key.repeat(20), resolve),
+      )
+    }
+    assert.ok(Object.keys(files).length > 2, "the values are in several files")
+    for (const key of keys) await readSmall(key)
+    await new Promise(resolve => setTimeout(resolve, 2))
+    // Reading "d" again makes its file the most recently used.
+    await readSmall("d")
+    const before = gets
+
+    small.trimCache()
+    await readSmall("d")
+    assert.equal(gets, before, "the most recently used file stays cached")
+    await readSmall("a")
+    assert.equal(gets, before + 1, "the file used longest ago is dropped")
+  })
+})

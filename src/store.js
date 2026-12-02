@@ -221,7 +221,7 @@ const Store = opt => {
   const radisk = Radisk(opt)
 
   return {
-    clearCache: radisk.clearCache,
+    trimCache: radisk.trimCache,
     get: (lex, cb) => {
       if (!lex || !utils.obj.is(lex)) {
         cb("lex required")

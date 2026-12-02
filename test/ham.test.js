@@ -9,32 +9,54 @@ const change = (soul, age) => ({
 })
 
 describe("trimGraph", () => {
-  test("removes the older half of the souls", async () => {
+  test("removes the half of the souls used longest ago", async () => {
     const graph = {}
     const hasNode = new Set()
+    const used = new Map()
     for (let i = 0; i < 150; i++) {
       hasNode.add(`soul${i}`)
+      used.set(`soul${i}`, 1000 + i)
       await Ham.mix(change(`soul${i}`, 1000 - i), graph, false, {})
     }
 
-    assert.equal(trimGraph(graph, hasNode), 75)
+    assert.equal(trimGraph(graph, hasNode, used), 75)
     assert.equal(Object.keys(graph).length, 75)
-    assert.ok(graph.soul149, "the newest soul is kept")
-    assert.equal(graph.soul0, undefined, "the oldest soul is removed")
+    assert.ok(graph.soul149, "the most recently used soul is kept")
+    assert.equal(graph.soul0, undefined, "the soul used longest ago is removed")
     assert.equal(hasNode.has("soul0"), false)
     assert.equal(hasNode.has("soul149"), true)
+    assert.equal(used.has("soul0"), false)
   })
 
-  test("orders souls by their newest state", async () => {
+  test("orders souls by when they were used, not their state", async () => {
     const graph = {}
-    await Ham.mix(change("updated", 5000), graph, false, {})
-    await Ham.mix(change("other", 1000), graph, false, {})
-    // A newer state on the older soul makes it the newest.
-    await Ham.mix(change("updated", 0), graph, false, {})
+    // Written long ago but just read, as media being played is.
+    await Ham.mix(change("read", 5000), graph, false, {})
+    await Ham.mix(change("idle", 0), graph, false, {})
+    const used = new Map([
+      ["read", 2000],
+      ["idle", 1000],
+    ])
 
-    trimGraph(graph, new Set())
-    assert.ok(graph.updated)
-    assert.equal(graph.other, undefined)
+    trimGraph(graph, new Set(), used)
+    assert.ok(graph.read)
+    assert.equal(graph.idle, undefined)
+  })
+
+  test("removes souls not used since a time", async () => {
+    const graph = {}
+    for (const soul of ["old", "recent", "unknown"]) {
+      await Ham.mix(change(soul, 0), graph, false, {})
+    }
+    const used = new Map([
+      ["old", 1000],
+      ["recent", 3000],
+    ])
+
+    assert.equal(trimGraph(graph, new Set(), used, 2000), 2)
+    assert.ok(graph.recent)
+    assert.equal(graph.old, undefined)
+    assert.equal(graph.unknown, undefined, "a soul with no use is removed")
   })
 })
 

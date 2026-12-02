@@ -241,7 +241,7 @@ const fileSystem = (opt: StoreOptions): FileSystemInterface => {
 }
 
 export interface StoreInterface {
-  clearCache: () => void
+  trimCache: (before?: number) => void
   get: (lex: Lex, cb: (err?: string | null, graph?: Graph) => void) => void
   put: (graph: Graph, cb: (err?: string | null) => void) => void
 }
@@ -256,7 +256,7 @@ const Store = (opt?: StoreOptions): StoreInterface => {
   const radisk = Radisk(options as never)
 
   return {
-    clearCache: radisk.clearCache,
+    trimCache: radisk.trimCache,
     get: (lex, cb) => {
       if (!lex || !utils.obj.is(lex)) {
         cb("lex required")
