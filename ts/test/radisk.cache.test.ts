@@ -218,3 +218,96 @@ describe("radisk with cache", () => {
     })
   })
 })
+
+describe("radisk trimCache", () => {
+  const puts: Record<string, string> = {}
+  let gets = 0
+  const radisk: RadiskInterface = Radisk({
+    write: 1,
+    cache: true,
+    store: {
+      get: (file: string, cb: (err?: string, data?: EncodedValue) => void) => {
+        gets++
+        cb(undefined, puts[file] as unknown as EncodedValue | undefined)
+      },
+      put: (
+        file: string,
+        data: string | EncodedValue | Record<string, unknown>,
+        cb: (err?: string) => void,
+      ) => {
+        puts[file] = data as unknown as string
+        cb(undefined)
+      },
+      list: (cb: (file?: string) => void) => {
+        Object.keys(puts).sort().forEach(cb)
+        cb()
+      },
+    },
+  })
+  const read = (key: string): Promise<unknown> =>
+    new Promise(resolve => radisk(key, (err, v) => resolve(v)))
+
+  test("keeps files used since the time and drops the rest", async () => {
+    await new Promise(resolve => radisk("key", "value", resolve))
+    assert.equal(await read("key"), "value")
+    const before = gets
+
+    radisk.trimCache(Date.now() - 60000)
+    assert.equal(await read("key"), "value")
+    assert.equal(gets, before, "a recently used file stays cached")
+
+    radisk.trimCache(Date.now() + 1)
+    assert.equal(await read("key"), "value")
+    assert.equal(gets, before + 1, "a dropped file is read from the store")
+  })
+
+  test("without a time drops the half of the files used longest ago", async () => {
+    // A small file size splits these values across files.
+    const files: Record<string, string> = {}
+    const small: RadiskInterface = Radisk({
+      size: 30,
+      cache: true,
+      store: {
+        get: (
+          file: string,
+          cb: (err?: string, data?: EncodedValue) => void,
+        ) => {
+          gets++
+          cb(undefined, files[file] as unknown as EncodedValue | undefined)
+        },
+        put: (
+          file: string,
+          data: string | EncodedValue | Record<string, unknown>,
+          cb: (err?: string) => void,
+        ) => {
+          files[file] = data as unknown as string
+          cb(undefined)
+        },
+        list: (cb: (file?: string) => void) => {
+          Object.keys(files).sort().forEach(cb)
+          cb()
+        },
+      },
+    })
+    const readSmall = (key: string): Promise<unknown> =>
+      new Promise(resolve => small(key, (err, v) => resolve(v)))
+    const keys = ["a", "b", "c", "d"]
+    for (const key of keys) {
+      await new Promise(resolve =>
+        small(key, "value " + key.repeat(20), resolve),
+      )
+    }
+    assert.ok(Object.keys(files).length > 2, "the values are in several files")
+    for (const key of keys) await readSmall(key)
+    await new Promise(resolve => setTimeout(resolve, 2))
+    // Reading "d" again makes its file the most recently used.
+    await readSmall("d")
+    const before = gets
+
+    small.trimCache()
+    await readSmall("d")
+    assert.equal(gets, before, "the most recently used file stays cached")
+    await readSmall("a")
+    assert.equal(gets, before + 1, "the file used longest ago is dropped")
+  })
+})

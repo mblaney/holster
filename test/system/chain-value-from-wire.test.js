@@ -56,17 +56,15 @@ describe("system - never written property returns null immediately", () => {
     })
   })
 
-  test("cleanup", (t, done) => {
-    // The data sent back above can still be being written when this runs,
-    // so removing the directory is retried.
-    fs.rm(
-      "test/system/chain-never-written",
-      {recursive: true, force: true, maxRetries: 5, retryDelay: 20},
-      err => {
-        assert.equal(err, null)
-        done()
-      },
-    )
+  test("cleanup", async () => {
+    // The data sent back above can still be being written when this runs.
+    // Radisk writes it to a temp file outside the directory and then moves it
+    // in, so removing the directory first leaves the temp file behind.
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await fs.promises.rm("test/system/chain-never-written", {
+      recursive: true,
+      force: true,
+    })
   })
 })
 
