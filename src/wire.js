@@ -1279,10 +1279,12 @@ const Wire = opt => {
     opt.peers = [`ws://localhost:${opt.port || 8765}`]
   }
   opt.peers.forEach(peer => {
+    // Kept across attempts, so a client waits longer each time it fails to
+    // connect, and never stops trying.
+    const retryHandler = createRetryHandler(Infinity)
     const start = () => {
       let ws = new WebSocket(peer)
       peers.push(ws)
-      const retryHandler = createRetryHandler()
 
       ws.onclose = () => {
         if (peers.indexOf(ws) !== -1) {

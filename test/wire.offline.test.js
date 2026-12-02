@@ -15,7 +15,7 @@ const relay = port => {
       if (msg.put) received.push(...Object.keys(msg.put))
     })
   })
-  return {received, wss}
+  return {received}
 }
 
 describe("wire writes made offline", () => {
@@ -54,6 +54,12 @@ describe("wire writes made offline", () => {
   })
 
   test("are sent from the store after the app restarts", async () => {
+    // The relays start first and keep running, so every wire uses
+    // mock-socket's WebSocket. A real one keeps retrying and the test never
+    // exits.
+    const first = relay(1283)
+    const second = relay(1284)
+
     // Nothing is listening on this port, so the write can't be sent.
     const offline = Wire(opt(1282))
     await new Promise(resolve =>
@@ -73,18 +79,14 @@ describe("wire writes made offline", () => {
     ])
 
     // A new wire on the same store, as the app has when it starts again.
-    const first = relay(1283)
     Wire(opt(1283))
     await wait(200)
     assert.ok(first.received.includes("offline_soul"))
     assert.equal(items.has("holster-offline-offline"), false)
-    first.wss.stop()
 
     // Once it's been sent, it isn't sent again on the next start.
-    const second = relay(1284)
     Wire(opt(1284))
     await wait(200)
     assert.equal(second.received.includes("offline_soul"), false)
-    second.wss.stop()
   })
 })

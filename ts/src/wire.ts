@@ -1353,10 +1353,12 @@ const Wire = (opt: HolsterOptions): WireAPI => {
   }
 
   options.peers.forEach((peer: string) => {
+    // Kept across attempts, so a client waits longer each time it fails to
+    // connect, and never stops trying.
+    const retryHandler = createRetryHandler(Infinity)
     const start = (): void => {
       let ws: WebSocket | null = new WebSocket(peer)
       peers.push(ws)
-      const retryHandler = createRetryHandler()
 
       ws.onclose = () => {
         if (ws && peers.indexOf(ws) !== -1) {
