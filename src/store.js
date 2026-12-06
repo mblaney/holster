@@ -1,3 +1,5 @@
+import Blobs from "./blobs.js"
+import BlobStore, {memoryBackend} from "./blobstore.js"
 import Radisk from "./radisk.js"
 import Radix from "./radix.js"
 import * as utils from "./utils.js"
@@ -217,11 +219,30 @@ const fileSystem = opt => {
 const Store = opt => {
   if (!utils.obj.is(opt)) opt = {}
   opt.file = String(opt.file || "radata")
-  if (!opt.store) opt.store = fileSystem(opt)
-  const radisk = Radisk(opt)
+  // A store given in the options keeps blobs with its own blob backend, or
+  // in memory without one, so it decides where everything is kept. Otherwise
+  // they're kept beside radisk's files, see blobstore.js.
+  const backend = opt.store && (opt.store.blob ?? memoryBackend())
+  const blob = Blobs(BlobStore(opt, backend), opt.keepBlobs, opt.blobUsage)
+  // Radisk has options of its own, so the caller's aren't changed. It
+  // reports the rels to blobs it writes, see blobs.js, and doesn't wait for
+  // a count, so its errors are logged here.
+  const radisk = Radisk({
+    ...opt,
+    store: opt.store ?? fileSystem(opt),
+    ref: (root, owner, delta) =>
+      blob
+        .ref(root, owner, delta)
+        .catch(err => console.log("error counting blob reference:", err)),
+  })
 
   return {
-    trimCache: radisk.trimCache,
+    blob,
+    // Drops what radisk and the blob store keep in memory, see wire.js.
+    trimCache: before => {
+      radisk.trimCache(before)
+      blob.trimCache(before)
+    },
     get: (lex, cb) => {
       if (!lex || !utils.obj.is(lex)) {
         cb("lex required")

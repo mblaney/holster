@@ -89,4 +89,75 @@ describe("wire writes made offline", () => {
     await wait(200)
     assert.equal(second.received.includes("offline_soul"), false)
   })
+
+  // A relay that passes each write it receives to receive, with the socket
+  // it came on, and returns the souls of the writes.
+  const answering = (port, receive) => {
+    const received = []
+    new Server(`ws://localhost:${port}`).on("connection", ws => {
+      ws.on("message", data => {
+        const msg = JSON.parse(data)
+        if (!msg.put) return
+
+        received.push(...Object.keys(msg.put))
+        receive(ws, msg)
+      })
+    })
+    return received
+  }
+  const acknowledge = (ws, msg) =>
+    ws.send(JSON.stringify({"#": "ack" + msg["#"], "@": msg["#"], err: null}))
+  const write = (wire, soul, value) =>
+    new Promise(resolve =>
+      wire.put({[soul]: {_: {"#": soul, ">": {x: 1}}, x: value}}, resolve),
+    )
+  const blobRel = {"#": "&someblob"}
+  const listed = () => JSON.parse(items.get("holster-offline-offline") ?? "[]")
+
+  test("a write that refers to a blob is sent until it's acknowledged", async () => {
+    // The relay drops the connection the first time, before acknowledging
+    // the write, and acknowledges it the second time.
+    let sends = 0
+    const received = answering(1303, (ws, msg) => {
+      if (++sends === 1) ws.close()
+      else acknowledge(ws, msg)
+    })
+    const wire = Wire(opt(1303))
+    await wait(100)
+
+    await write(wire, "blob_soul", blobRel)
+    await wait(20)
+    assert.ok(listed().includes("blob_soul"), "listed until acknowledged")
+    await wait(300)
+    assert.deepEqual(received, ["blob_soul", "blob_soul"])
+    assert.equal(listed().includes("blob_soul"), false)
+  })
+
+  test("a write without blobs isn't sent again when the connection drops", async () => {
+    const received = answering(1304, ws => ws.close())
+    const wire = Wire(opt(1304))
+    await wait(100)
+
+    await write(wire, "plain_soul", "plain")
+    await wait(300)
+    assert.deepEqual(received, ["plain_soul"])
+  })
+
+  test("a write that refers to a blob is sent again after the app restarts", async () => {
+    // The first relay never acknowledges anything.
+    answering(1305, () => {})
+    const second = answering(1306, acknowledge)
+    const first = Wire(opt(1305))
+    await wait(100)
+
+    await write(first, "restart_soul", blobRel)
+    await wait(100)
+    assert.ok(listed().includes("restart_soul"))
+
+    // A new wire on the same store, as the app has when it starts again.
+    Wire(opt(1306))
+    await wait(200)
+    assert.ok(second.includes("restart_soul"))
+    assert.equal(listed().includes("restart_soul"), false)
+  })
 })

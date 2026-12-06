@@ -3,10 +3,11 @@
 // the same data again to check a sample of them reached disk. Results are
 // sent back to run.js over IPC.
 
+import {openAsBlob} from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
 import {isDeepStrictEqual} from "node:util"
-import {scenarios} from "./scenarios.js"
+import {mediaByte, scenarios} from "./scenarios.js"
 
 const [mode, lib, name, dir] = process.argv.slice(2)
 const scenario = scenarios[name]
@@ -51,6 +52,8 @@ const holsterChain = root => ({
         .put(data, err => (err ? reject(new Error(err)) : resolve())),
     ),
   get: soul => new Promise(resolve => root.get(soul, resolve)),
+  // Reads a range of the blob at a record's blob property.
+  read: (soul, start, end) => root.get(soul).next("blob").read(start, end),
 })
 
 // The same for Gun, where a callback gets an ack with an err property.
@@ -161,16 +164,16 @@ const adapters = {
 
 const open = () => adapters[lib][scenario.layer ?? "api"]()
 
-const withTimeout = (promise, ms = PUT_TIMEOUT_MS) =>
-  Promise.race([
-    promise,
-    new Promise((_, reject) =>
-      setTimeout(
-        () => reject(new Error(`No answer after ${ms}ms`)),
-        ms,
-      ).unref(),
-    ),
-  ])
+// The timer is cleared once promise settles, since until it fires it keeps
+// what promise resolved with in memory.
+const withTimeout = (promise, ms = PUT_TIMEOUT_MS) => {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`No answer after ${ms}ms`)), ms)
+    timer.unref()
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
 
 // Tracks the highest memory use while the scenario runs.
 function memorySampler() {
@@ -188,17 +191,39 @@ function memorySampler() {
   }
 }
 
+// Holster keeps blobs in a folder beside its data folder, which counts
+// towards its disk use too.
 async function diskUsage(folder) {
+  const blobs = `${folder}-blobs`
+  const data = await folderUsage(folder)
+  const exists = await fs.stat(blobs).then(
+    () => true,
+    () => false,
+  )
+  if (!exists) return data
+
+  const blobData = await folderUsage(blobs)
+  return {
+    bytes: data.bytes + blobData.bytes,
+    files: data.files + blobData.files,
+  }
+}
+
+async function folderUsage(folder) {
   let bytes = 0
   let files = 0
   for (const entry of await fs.readdir(folder, {withFileTypes: true})) {
     const entryPath = path.join(folder, entry.name)
     if (entry.isDirectory()) {
-      const inner = await diskUsage(entryPath)
+      const inner = await folderUsage(entryPath)
       bytes += inner.bytes
       files += inner.files
     } else {
-      bytes += (await fs.stat(entryPath)).size
+      // A temporary file can be renamed while the folder is read.
+      const stat = await fs.stat(entryPath).catch(() => null)
+      if (!stat) continue
+
+      bytes += stat.size
       files++
     }
   }
@@ -280,6 +305,86 @@ async function verify(db) {
   return {matched, sampled: sample.length, mismatches}
 }
 
+// A media scenario's file is written beside the data folder, outside it so it
+// doesn't count towards disk use, and its record is named after it.
+const mediaFile = path.join(path.dirname(dir), "media")
+const mediaSoul = "media"
+// Media is read back in ranges of this many bytes, as a player reads it.
+const MEDIA_RANGE = 4 * 1024 ** 2
+
+// The bytes of a media file from start to end. They're filled in a loop,
+// since Uint8Array.from builds an array of numbers first, which would count
+// towards the memory a read uses.
+const mediaBytes = (start, end) => {
+  const bytes = new Uint8Array(end - start)
+  for (let i = 0; i < bytes.length; i++) bytes[i] = mediaByte(start + i)
+  return bytes
+}
+
+// Writes the scenario's file to disk, then times storing it as a blob.
+async function writeMedia(db) {
+  const handle = await fs.open(mediaFile, "w")
+  for (let start = 0; start < scenario.media; start += MEDIA_RANGE) {
+    const end = Math.min(start + MEDIA_RANGE, scenario.media)
+    await handle.write(mediaBytes(start, end))
+  }
+  await handle.close()
+  const blob = await openAsBlob(mediaFile)
+
+  const errors = []
+  const stopSampling = memorySampler()
+  const start = performance.now()
+  try {
+    await withTimeout(db.put(mediaSoul, {mimeType: "audio/mpeg", blob}))
+  } catch (err) {
+    errors.push(err.message)
+  }
+  const totalMs = performance.now() - start
+  const memory = stopSampling()
+  return {
+    writes: 1,
+    failures: errors.length,
+    errors,
+    totalMs,
+    writesPerSecond: 1000 / totalMs,
+    latencyMs: {p50: totalMs, p95: totalMs, p99: totalMs, max: totalMs},
+    peakRss: memory.rss,
+    peakHeapUsed: memory.heapUsed,
+    disk: await diskUsage(dir),
+  }
+}
+
+// Reads the blob back a range at a time, timing only the reads, and checks
+// every byte.
+async function readMedia(db) {
+  let readMs = 0
+  let matched = 1
+  const stopSampling = memorySampler()
+  for (let start = 0; start < scenario.media; start += MEDIA_RANGE) {
+    const end = Math.min(start + MEDIA_RANGE, scenario.media)
+    const before = performance.now()
+    const bytes = await withTimeout(db.read(mediaSoul, start, end)).catch(
+      () => null,
+    )
+    readMs += performance.now() - before
+    if (!bytes || !isDeepStrictEqual(bytes, mediaBytes(start, end))) {
+      matched = 0
+      break
+    }
+  }
+  const memory = stopSampling()
+  return {
+    matched,
+    sampled: 1,
+    mismatches: matched ? [] : [mediaSoul],
+    readMs,
+    peakRss: memory.rss,
+  }
+}
+
 const db = await open()
-const result = mode === "write" ? await write(db) : await verify(db)
+const result =
+  mode === "write"
+    ? await (scenario.media ? writeMedia(db) : write(db))
+    : await (scenario.media ? readMedia(db) : verify(db))
 process.send(result, () => process.exit(0))

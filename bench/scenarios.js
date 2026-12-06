@@ -37,6 +37,21 @@ function* records(count, soul, data) {
   for (let i = 0; i < count; i++) yield [soul(i), data(i)]
 }
 
+// The byte at each position of a media file, which differs from piece to
+// piece so a piece out of place is noticed.
+export const mediaByte = i => (i * 7 + 3) % 251
+
+// One file stored as a blob by a user, the way an app stores media, and read
+// back a range at a time, as a player does. It's written to disk before
+// timing starts and put as a Blob backed by the file, so it's never held in
+// memory, as a server storing a download does.
+const media = (size, description) => ({
+  description,
+  layer: "user",
+  libs: ["holster"],
+  media: size,
+})
+
 export const scenarios = {
   "small-sequential": {
     description: "10,000 small records, one at a time",
@@ -171,6 +186,12 @@ export const scenarios = {
         {round: 4, body: text(100, 800 + i)},
       ]),
   },
+  "blob-1mb": media(1024 ** 2, "A 1 MB file stored as a blob by a user"),
+  "blob-30mb": media(30 * 1024 ** 2, "A 30 MB file stored as a blob by a user"),
+  "blob-300mb": media(
+    300 * 1024 ** 2,
+    "A 300 MB file stored as a blob by a user",
+  ),
   // Below the API, the way store.put writes each property, so encoding and
   // file writes are measured without the rest of put.
   "radisk-direct": {

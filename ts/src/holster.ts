@@ -3,6 +3,7 @@
  * Provides chainable interface for get, put, on, off operations
  */
 
+import type {Bytes} from "./blob.ts"
 import * as utils from "./utils.ts"
 import Wire, {type WireAPI} from "./wire.ts"
 import User, {type UserInterface} from "./user.ts"
@@ -56,19 +57,9 @@ export interface HolsterAPI {
     (key: string | null, lex?: null, _opt?: WireOptions): AwaitableHolsterAPI
   }
   put: {
-    (
-      data: GraphValue | Record<string, GraphValue>,
-      set: boolean,
-      cb: (data?: string | null) => void,
-    ): void
-    (
-      data: GraphValue | Record<string, GraphValue>,
-      cb: (data?: string | null) => void,
-    ): void
-    (
-      data: GraphValue | Record<string, GraphValue>,
-      set?: boolean,
-    ): Promise<void>
+    (data: PutValue, set: boolean, cb: (data?: string | null) => void): void
+    (data: PutValue, cb: (data?: string | null) => void): void
+    (data: PutValue, set?: boolean): Promise<void>
   }
   on: {
     (
@@ -79,7 +70,20 @@ export interface HolsterAPI {
     ): void
     (cb: (data: unknown) => void, _get?: boolean, _opt?: WireOptions): void
   }
-  off: (cb?: (data: unknown) => void) => HolsterAPI | void
+  read: {
+    (start?: number, end?: number): Promise<Uint8Array | null>
+    (cb: (bytes: Uint8Array | null) => void): void
+    (start: number, end: number, cb: (bytes: Uint8Array | null) => void): void
+  }
+  progress: {
+    (): Promise<number | null>
+    (cb: (percent: number | null) => void): void
+  }
+  off: {
+    (cb?: (data: unknown) => void): HolsterAPI | void
+    // Stops a listener given to progress.
+    (cb: (percent: number | null) => void): void
+  }
   user: () => UserInterface & HolsterAPI
   wire: WireAPI
   SEA: typeof SEA
@@ -102,6 +106,10 @@ interface Thenable {
 // the "has a real callback" ones genuinely don't have a .then.
 export type AwaitableHolsterAPI = HolsterAPI & Thenable
 
+// What put accepts: graph values, and bytes at any depth, which are stored as
+// blobs and put as rels to them.
+export type PutValue = GraphValue | Bytes | {[key: string]: PutValue}
+
 const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
   let options: HolsterOptions
   if (typeof opt === "string") options = {peers: [opt]}
@@ -119,6 +127,9 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
   // creates use their own, separate contexts, so off() just needs to
   // call the detach function this stores to tear the whole thing down.
   const nested = new Map<(data: unknown) => void, () => void>()
+  // Blob progress listeners, keyed by the caller's callback, with the
+  // function that stops each one, or null until it's started.
+  const progressing = new Map<object, (() => void) | null>()
   // Serializes concurrent creation of a missing rel for the same
   // soul+item, so only the first caller creates it and the rest reuse
   // its result rather than each minting a competing soul. Map<soul,
@@ -165,6 +176,30 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
     }
     const error = JSON.stringify(data)
     return `error ${error} cannot be converted to a graph`
+  }
+
+  const isBytes = (data: unknown): data is Bytes =>
+    data instanceof Uint8Array ||
+    (typeof Blob !== "undefined" && data instanceof Blob)
+
+  const hasBytes = (data: unknown): boolean =>
+    isBytes(data) ||
+    (utils.obj.is(data) &&
+      Object.values(data as Record<string, unknown>).some(hasBytes))
+
+  // Returns data with any bytes in it stored as blobs, and replaced by rels
+  // to them.
+  const withBlobs = async (data: unknown): Promise<unknown> => {
+    if (isBytes(data)) return utils.rel.ify("&" + (await wire.blob(data)))
+    if (!utils.obj.is(data)) return data
+
+    const converted: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(
+      data as Record<string, unknown>,
+    )) {
+      converted[key] = await withBlobs(value)
+    }
+    return converted
   }
 
   // Reads the current data at a rel's target soul, retrying briefly since a
@@ -227,10 +262,12 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
               utils.userSignature
             ]
             const node = msg.put[soul]!
+            // Rels to blobs are left as they are, so data that's copied
+            // somewhere else still refers to the blob.
             await Promise.all(
               Object.keys(node).map(async key => {
                 const id = utils.rel.is(node[key] as GraphValue)
-                if (!id) return
+                if (!id || id[0] === "&") return
                 const ctx = allctx.get(ctxid!)
                 node[key] = (await readRelTarget(
                   id,
@@ -322,7 +359,10 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
             ctx.chain[i]!.soul = id
             allctx.set(ctxid!, {...ctx})
             if (on) {
-              api(ctxid).on(request.on!, cb, request._get, request._opt)
+              // The node is read straight away, since what's being waited for
+              // can arrive in the same put as the rel, and a blob's node is
+              // never put at all.
+              api(ctxid).on(request.on!, cb, true, request._opt)
             } else {
               api(ctxid).next(
                 null as never,
@@ -438,6 +478,7 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
         put?: GraphValue | Record<string, GraphValue>
         on?: LexFilter
         off?: boolean
+        blob?: boolean
         _opt?: WireOptions
         _get?: boolean
       },
@@ -452,6 +493,7 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
       const put = typeof request.put !== "undefined"
       const on = typeof request.on !== "undefined"
       const off = typeof request.off !== "undefined"
+      const blob = typeof request.blob !== "undefined"
 
       let found = false
       const ctx = allctx.get(ctxid!)
@@ -494,9 +536,14 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
                   api(ctxid).on(request.on!, cb!, request._get, request._opt)
                 } else if (off) {
                   api(ctxid).off(cb as never)
+                } else if (blob) {
+                  blobSoul(cb!)
                 }
               } else if (get) {
                 cb!(node[item!])
+              } else if (blob) {
+                // A plain value on the way to the blob.
+                cb!(null)
               } else if (put) {
                 createRel(
                   soul!,
@@ -580,6 +627,35 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
       }
 
       return ctx.chain[ctx.chain.length - 1]!
+    }
+
+    // Resolves the chain, calling cb with the soul of the blob it ends at, or
+    // null when it doesn't end at one. Reads leave rels to blobs as they are,
+    // so the rel is read from the parent node.
+    const blobSoul = (cb: (soul: string | null) => void): void => {
+      // resolve calls back with null, or with a soul when it calls this
+      // again with the chain resolved further.
+      const resolved = resolve({blob: true}, found =>
+        cb(typeof found === "string" ? found : null),
+      )
+      if (!resolved) return
+
+      const {item, soul} = resolved
+      if (!soul) {
+        cb(null)
+        return
+      }
+
+      const ctx = allctx.get(ctxid!)
+      wire.get(
+        {"#": soul, ".": item!},
+        msg => {
+          const node = msg.put && msg.put[soul]
+          const id = utils.rel.is(node && node[item!])
+          cb(id && id[0] === "&" ? id : null)
+        },
+        {secure: !!ctx?.user || !!options.secure},
+      )
     }
 
     return {
@@ -699,7 +775,7 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
       } as HolsterAPI["next"],
 
       put: function (
-        data: GraphValue | Record<string, GraphValue>,
+        value: PutValue,
         set?: boolean | ((data?: string | null) => void),
         cb?: (data?: string | null) => void,
       ): void | Promise<void> {
@@ -719,7 +795,7 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
         // success - so a promise here can reject, not just resolve.
         if (!callback) {
           const promise = new Promise<void>((promiseResolve, reject) => {
-            api(ctxid).put(data, isSet, err =>
+            api(ctxid).put(value, isSet, err =>
               err ? reject(new Error(err)) : promiseResolve(),
             )
           })
@@ -748,6 +824,19 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
           if (callback) callback("error please provide a key using get(key)")
           return
         }
+
+        // Bytes are stored as blobs, and put as rels to them.
+        if (hasBytes(value)) {
+          withBlobs(value).then(
+            converted =>
+              api(ctxid).put(converted as PutValue, isSet, callback!),
+            err => callback?.(`error storing blob: ${(err as Error).message}`),
+          )
+          return
+        }
+
+        // Without bytes, it's graph data.
+        let data = value as GraphValue | Record<string, GraphValue>
 
         const ctx = allctx.get(ctxid!)
         if (!ctx) return
@@ -785,7 +874,9 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
               let node = msg.put && msg.put[soul]
               const current = node && node[item!]
               const id = utils.rel.is(current as GraphValue)
-              if (!id) {
+              // A blob's node isn't graph data, so a rel to one is replaced
+              // like any other value.
+              if (!id || id[0] === "&") {
                 if (!node) node = {} as never
                 node[item!] = (isSet ? data : data) as GraphValue
                 const g = await graph(
@@ -867,7 +958,8 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
             const current = node && node[item!]
 
             const id = utils.rel.is(current as GraphValue)
-            if (!id) {
+            // A rel to a blob is replaced by a rel to a new node.
+            if (!id || id[0] === "&") {
               if (!node) node = {} as never
               // The current rel doesn't exist, so add it first, along with
               // the data's values. Nested objects need rels of their own, so
@@ -1214,6 +1306,98 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
         )
       } as HolsterAPI["on"],
 
+      // Reads bytes from start to end of the blob the chain ends at, all of
+      // it by default, as a Uint8Array, or null if it can't be fetched.
+      read: function (
+        start?: number | ((bytes: Uint8Array | null) => void),
+        end?: number | ((bytes: Uint8Array | null) => void),
+        cb?: (bytes: Uint8Array | null) => void,
+      ): Promise<Uint8Array | null> | void {
+        // The range and callback, which come first when there's no range.
+        let first: number | undefined
+        let last: number | undefined
+        let done: ((bytes: Uint8Array | null) => void) | undefined
+        if (typeof start === "function") {
+          done = start
+        } else if (typeof end === "function") {
+          first = start
+          done = end
+        } else {
+          first = start
+          last = end
+          done = cb
+        }
+
+        const read = (respond: (bytes: Uint8Array | null) => void): void => {
+          if (!ctxid) {
+            console.log("error please provide a key using get(key)")
+            respond(null)
+            return
+          }
+
+          blobSoul(soul => {
+            allctx.delete(ctxid!)
+            if (!soul) {
+              respond(null)
+              return
+            }
+
+            wire.get({"#": soul}, async msg => {
+              // Wire only gives a blob's node with a size a blob can have.
+              const size = msg.put?.[soul]?.size
+              if (typeof size !== "number") {
+                respond(null)
+                return
+              }
+
+              const from = Math.min(Math.max(first ?? 0, 0), size)
+              const to = Math.min(Math.max(last ?? size, from), size)
+              respond(await wire.read(soul.slice(1), from, to))
+            })
+          })
+        }
+        if (!done) return new Promise(read)
+
+        read(done)
+      } as HolsterAPI["read"],
+
+      // Resolves with how much of the blob the chain ends at is stored here,
+      // from 0 to 100, or null if it doesn't end at a blob. With a callback,
+      // calls it now and each time a piece is stored, until off stops it.
+      progress: function (
+        cb?: (percent: number | null) => void,
+      ): Promise<number | null> | void {
+        if (!ctxid) {
+          console.log("error please provide a key using get(key)")
+          if (cb) cb(null)
+          return
+        }
+
+        // Set now, so off works before the blob is found.
+        if (cb) progressing.set(cb, null)
+        const result = new Promise<number | null>(resolve => {
+          blobSoul(soul => {
+            allctx.delete(ctxid!)
+            if (!soul) {
+              if (cb) {
+                progressing.delete(cb)
+                cb(null)
+              }
+              resolve(null)
+              return
+            }
+
+            const root = soul.slice(1)
+            if (!cb) {
+              wire.progress(root).then(resolve)
+            } else if (progressing.has(cb)) {
+              progressing.set(cb, wire.progress(root, cb))
+            }
+          })
+        })
+        if (!cb) return result
+      } as HolsterAPI["progress"],
+
       off: function (cb?: (data: unknown) => void): HolsterAPI | void {
         if (!ctxid) {
           console.log("error please provide a key using get(key)")
@@ -1224,6 +1408,13 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
         if (cb && nested.has(cb)) {
           nested.get(cb)!()
           nested.delete(cb)
+          return
+        }
+
+        if (cb && progressing.has(cb)) {
+          const stop = progressing.get(cb)
+          progressing.delete(cb)
+          if (stop) stop()
           return
         }
 
@@ -1248,7 +1439,7 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
           map.delete(cb!)
           allctx.delete(ctxid!)
         })
-      },
+      } as HolsterAPI["off"],
 
       user: () => {
         if (!(user as {get?: unknown}).get) {

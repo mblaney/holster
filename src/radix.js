@@ -101,8 +101,11 @@ const Radix = () => {
           ? found[group]
           : found[record]
       }
-      // Otherwise create a new record at the provided key for value.
+      // Otherwise create a new record at the provided key for value, and
+      // return the value it replaced.
+      const replaced = found[record]
       found[record] = value
+      return replaced
     } else {
       // Found at a shorter key, try again.
       if (!found[group]) {

@@ -1,4 +1,5 @@
 import {z} from "zod"
+import type {BlobBackend} from "./blobstore.ts"
 
 // ============================================================================
 // Core Primitive Types
@@ -171,11 +172,21 @@ export type MessageId = z.infer<typeof MessageIdSchema>
 /**
  * Wire message - protocol for network communication
  */
+// A request for a blob's piece list or one of its pieces, which a reply
+// repeats.
+export const BlobRequestSchema = z.object({
+  "#": z.string().optional(),
+  list: z.boolean().optional(),
+  piece: z.number().optional(),
+})
+export type BlobRequest = z.infer<typeof BlobRequestSchema>
+
 export const WireMessageSchema = z.object({
   "#": MessageIdSchema.optional(),
   "@": MessageIdSchema.optional(),
   get: LexSchema.optional(),
   put: GraphSchema.optional(),
+  blob: BlobRequestSchema.optional(),
   err: z.string().optional(),
   throttle: z.number().optional(),
 })
@@ -312,6 +323,8 @@ export interface FileSystemInterface {
     cb: (err?: string | null) => void,
   ) => void
   list: (cb: (file?: string) => void) => void
+  // Where blobs are kept, which is in memory without one, see blobstore.ts.
+  blob?: BlobBackend
 }
 
 /**
@@ -322,8 +335,16 @@ export const StoreOptionsSchema = z.object({
   store: FileSystemInterfaceSchema.optional(),
   indexedDB: z.boolean().optional(),
   secure: z.boolean().optional(),
+  keepBlobs: z.boolean().optional(),
 })
-export type StoreOptions = z.infer<typeof StoreOptionsSchema>
+// The schema can only check that store has functions, so its type is given
+// here.
+export type StoreOptions = Omit<z.infer<typeof StoreOptionsSchema>, "store"> & {
+  store?: FileSystemInterface
+  // Set by Wire, told when a blob starts or stops counting towards an
+  // owner's storage, see blobs.ts.
+  blobUsage?: (owner: string, bytes: number) => void
+}
 
 /**
  * Radisk options
@@ -344,6 +365,8 @@ export interface RadiskOptions {
   size?: number
   cache?: boolean
   store?: FileSystemInterface
+  // Told when a rel to a blob is written or replaced, see blobs.ts.
+  ref?: (root: string, owner: string, change: number) => void
 }
 
 // ============================================================================
@@ -419,9 +442,11 @@ export const HolsterOptionsSchema = z
     wss: z.any().optional(),
     maxConnections: z.number().optional(),
     maxMessageSize: z.number().optional(),
+    maxBlobSize: z.number().optional(),
     maxQueueLength: z.number().optional(),
     userLimit: z.boolean().optional(),
     defaultLimit: z.number().optional(),
+    keepBlobs: z.boolean().optional(),
   })
   .passthrough()
 export type HolsterOptions = z.infer<typeof HolsterOptionsSchema>
