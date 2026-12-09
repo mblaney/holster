@@ -21,6 +21,9 @@ const Holster = opt => {
   // creates use their own, separate contexts, so off() just needs to
   // call the detach function this stores to tear the whole thing down.
   const nested = new Map()
+  // Blob progress listeners, keyed by the caller's callback, with the
+  // function that stops each one, or null until it's started.
+  const progressing = new Map()
   // Serializes concurrent creation of a missing rel for the same
   // soul+item, so only the first caller creates it and the rest reuse
   // its result rather than each minting a competing soul. Map<soul,
@@ -69,6 +72,26 @@ const Holster = opt => {
     return `error ${error} cannot be converted to a graph`
   }
 
+  const isBytes = data =>
+    data instanceof Uint8Array ||
+    (typeof Blob !== "undefined" && data instanceof Blob)
+
+  const hasBytes = data =>
+    isBytes(data) || (utils.obj.is(data) && Object.values(data).some(hasBytes))
+
+  // Returns data with any bytes in it stored as blobs, and replaced by rels
+  // to them.
+  const withBlobs = async data => {
+    if (isBytes(data)) return utils.rel.ify("&" + (await wire.blob(data)))
+    if (!utils.obj.is(data)) return data
+
+    const converted = {}
+    for (const [key, value] of Object.entries(data)) {
+      converted[key] = await withBlobs(value)
+    }
+    return converted
+  }
+
   // Reads the current data at a rel's target soul, retrying briefly since a
   // freshly created rel's target can still be mid-flight when first read.
   // Shared by a one-off get() resolving rels found on the returned node,
@@ -112,11 +135,13 @@ const Holster = opt => {
             delete msg.put[soul]._
             delete msg.put[soul][utils.userPublicKey]
             delete msg.put[soul][utils.userSignature]
-            // Resolve any rels on the node before returning to the user.
+            // Resolve any rels on the node before returning to the user. Rels
+            // to blobs are left as they are, so data that's copied somewhere
+            // else still refers to the blob.
             await Promise.all(
               Object.keys(msg.put[soul]).map(async key => {
                 const id = utils.rel.is(msg.put[soul][key])
-                if (!id) return
+                if (!id || id[0] === "&") return
 
                 const ctx = allctx.get(ctxid)
                 msg.put[soul][key] = await readRelTarget(
@@ -195,7 +220,10 @@ const Holster = opt => {
             ctx.chain[i].soul = id
             allctx.set(ctxid, {...ctx})
             if (on) {
-              api(ctxid).on(request.on, cb, request._get, request._opt)
+              // The node is read straight away, since what's being waited for
+              // can arrive in the same put as the rel, and a blob's node is
+              // never put at all.
+              api(ctxid).on(request.on, cb, true, request._opt)
             } else {
               api(ctxid).next(null, request.get, cb, request._opt)
             }
@@ -297,6 +325,7 @@ const Holster = opt => {
       const put = typeof request.put !== "undefined"
       const on = typeof request.on !== "undefined"
       const off = typeof request.off !== "undefined"
+      const blob = typeof request.blob !== "undefined"
 
       let found = false
       const ctx = allctx.get(ctxid)
@@ -336,10 +365,15 @@ const Holster = opt => {
                   api(ctxid).on(request.on, cb, request._get, request._opt)
                 } else if (off) {
                   api(ctxid).off(cb)
+                } else if (blob) {
+                  blobSoul(cb)
                 }
               } else if (get) {
                 // Request was not for a node, return property on current soul.
                 cb(node[item])
+              } else if (blob) {
+                // A plain value on the way to the blob.
+                cb(null)
               } else if (put) {
                 // Request was chained before put, so rel doesn't exist yet.
                 createRel(soul, item, node, ctx.user, (err, relId) => {
@@ -412,6 +446,31 @@ const Holster = opt => {
 
       // Return the last context, ie the soul required by the calling code.
       return ctx.chain[ctx.chain.length - 1]
+    }
+
+    // Resolves the chain, calling cb with the soul of the blob it ends at, or
+    // null when it doesn't end at one. Reads leave rels to blobs as they are,
+    // so the rel is read from the parent node.
+    const blobSoul = cb => {
+      const resolved = resolve({blob: true}, cb)
+      if (!resolved) return
+
+      const {item, soul} = resolved
+      if (!soul) {
+        cb(null)
+        return
+      }
+
+      const ctx = allctx.get(ctxid)
+      wire.get(
+        {"#": soul, ".": item},
+        msg => {
+          const node = msg.put && msg.put[soul]
+          const id = utils.rel.is(node && node[item])
+          cb(id && id[0] === "&" ? id : null)
+        },
+        {secure: !!(ctx.user || opt.secure)},
+      )
     }
 
     return {
@@ -538,6 +597,15 @@ const Holster = opt => {
           return
         }
 
+        // Bytes are stored as blobs, and put as rels to them.
+        if (hasBytes(data)) {
+          withBlobs(data).then(
+            converted => api(ctxid).put(converted, set, cb),
+            err => cb(`error storing blob: ${err.message}`),
+          )
+          return
+        }
+
         const ctx = allctx.get(ctxid)
         // ctx already removed by another chained callback is ok?
         if (!ctx) return
@@ -577,7 +645,9 @@ const Holster = opt => {
               let node = msg.put && msg.put[soul]
               const current = node && node[item]
               const id = utils.rel.is(current)
-              if (!id) {
+              // A blob's node isn't graph data, so a rel to one is replaced
+              // like any other value.
+              if (!id || id[0] === "&") {
                 // Not a rel, can just put the data.
                 if (!node) node = {}
                 node[item] = data
@@ -646,7 +716,8 @@ const Holster = opt => {
             const current = node && node[item]
 
             const id = utils.rel.is(current)
-            if (!id) {
+            // A rel to a blob is replaced by a rel to a new node.
+            if (!id || id[0] === "&") {
               // The current rel doesn't exist, so add it first, along with
               // the data's values. Nested objects need rels of their own, so
               // they're put afterwards.
@@ -934,6 +1005,90 @@ const Holster = opt => {
           {..._opt, secure: !!(ctx.user || opt.secure)},
         )
       },
+      // Reads bytes from start to end of the blob the chain ends at, all of
+      // it by default, as a Uint8Array, or null if it can't be fetched.
+      read: (start, end, cb) => {
+        // The range and callback, which come first when there's no range.
+        let first
+        let last
+        let done
+        if (typeof start === "function") {
+          done = start
+        } else if (typeof end === "function") {
+          first = start
+          done = end
+        } else {
+          first = start
+          last = end
+          done = cb
+        }
+
+        const read = respond => {
+          if (!ctxid) {
+            console.log("error please provide a key using get(key)")
+            respond(null)
+            return
+          }
+
+          blobSoul(soul => {
+            allctx.delete(ctxid)
+            if (!soul) {
+              respond(null)
+              return
+            }
+
+            wire.get({"#": soul}, async msg => {
+              // Wire only gives a blob's node with a size a blob can have.
+              const size = msg.put?.[soul]?.size
+              if (typeof size !== "number") {
+                respond(null)
+                return
+              }
+
+              const from = Math.min(Math.max(first ?? 0, 0), size)
+              const to = Math.min(Math.max(last ?? size, from), size)
+              respond(await wire.read(soul.slice(1), from, to))
+            })
+          })
+        }
+        if (typeof done !== "function") return new Promise(read)
+
+        read(done)
+      },
+      // Resolves with how much of the blob the chain ends at is stored here,
+      // from 0 to 100, or null if it doesn't end at a blob. With a callback,
+      // calls it now and each time a piece is stored, until off stops it.
+      progress: cb => {
+        if (!ctxid) {
+          console.log("error please provide a key using get(key)")
+          if (cb) cb(null)
+          return
+        }
+
+        // Set now, so off works before the blob is found.
+        if (cb) progressing.set(cb, null)
+        const result = new Promise(resolve => {
+          blobSoul(soul => {
+            allctx.delete(ctxid)
+            if (!soul) {
+              if (cb) {
+                progressing.delete(cb)
+                cb(null)
+              }
+              resolve(null)
+              return
+            }
+
+            const root = soul.slice(1)
+            if (!cb) {
+              wire.progress(root).then(resolve)
+            } else if (progressing.has(cb)) {
+              progressing.set(cb, wire.progress(root, cb))
+            }
+          })
+        })
+        if (!cb) return result
+      },
       off: cb => {
         if (!ctxid) {
           console.log("error please provide a key using get(key)")
@@ -944,6 +1099,13 @@ const Holster = opt => {
         if (nested.has(cb)) {
           nested.get(cb)()
           nested.delete(cb)
+          return
+        }
+
+        if (progressing.has(cb)) {
+          const stop = progressing.get(cb)
+          progressing.delete(cb)
+          if (stop) stop()
           return
         }
 

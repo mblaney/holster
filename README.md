@@ -85,3 +85,4 @@ management and email integration.
 - When modifying files run: `npx prettier . --write`
 - To run the JavaScript tests use: `npm run test`
 - To run the TypeScript tests use: `npm run test:ts`
+- How files are stored and transferred, as blobs, is described in [BLOBS.md](BLOBS.md)

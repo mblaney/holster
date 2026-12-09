@@ -23,6 +23,15 @@ const unit = String.fromCharCode(31)
 const group = String.fromCharCode(29)
 const record = String.fromCharCode(30)
 
+// Returns the root of the blob a stored value is a rel to, or null. A value
+// can be stored with its state and signature, as [value, state, sig].
+const blobRoot = (value: unknown): string | null => {
+  const soul = utils.rel.is(
+    (value instanceof Array ? value[0] : value) as GraphValue,
+  )
+  return soul && soul[0] === "&" ? soul.slice(1) : null
+}
+
 export interface RadiskInterface extends RadixFunction {
   // Override call signature to support both get (with callback) and put (with value and optional callback)
   // Accepts GraphValue (raw values) OR EncodedValue (tuples) - see src/radisk.js and tests
@@ -102,6 +111,7 @@ const Radisk = (opt: RadiskOptions) => {
     size: opt.size || 1024 * 1024,
     cache: opt.cache !== undefined ? opt.cache : true,
     store: opt.store,
+    ref: opt.ref,
   }
 
   if (!options.store) {
@@ -260,6 +270,21 @@ const Radisk = (opt: RadiskOptions) => {
         }
         save.mix(candidate || "!", save.start, undefined)
       },
+      // Writes a key from the batch into a file's tree. A rel to a blob that's
+      // added or replaced is reported to opt.ref, with the owner of the node
+      // it's in, which is the only place that sees the old and new values.
+      put: (disk: RadixFunction, key: string, value: unknown): void => {
+        const before = blobRoot(disk(key, value as EncodedValue))
+        const after = blobRoot(value)
+        if (!options.ref || before === after) return
+
+        const soul = key.slice(0, key.indexOf(enq))
+        const pubKey = soul + enq + utils.userPublicKey
+        const pub = rad(pubKey) ?? disk(pubKey)
+        const owner = ((pub instanceof Array ? pub[0] : pub) as string) || ""
+        if (before) options.ref(before, owner, -1)
+        if (after) options.ref(after, owner, 1)
+      },
       mix: (file: string, start: string, end?: string): void => {
         save.start = undefined
         if (cache.has(file)) {
@@ -272,7 +297,7 @@ const Radisk = (opt: RadiskOptions) => {
               save.start = key
               return true
             }
-            disk(key, value)
+            save.put(disk, key, value)
             return undefined
           })
           radisk.write(file, disk, save.next)
@@ -285,7 +310,7 @@ const Radisk = (opt: RadiskOptions) => {
                 save.start = key
                 return true
               }
-              disk!(key, value)
+              save.put(disk!, key, value)
               return undefined
             })
             // Populate the cache with this merge synchronously, before the

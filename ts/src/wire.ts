@@ -3,13 +3,28 @@
  * Handles message routing, rate limiting, and graph synchronization
  */
 
+import {
+  PIECE_SIZE,
+  hasPiece,
+  hash,
+  listCount,
+  listSize,
+  piece,
+  pieceCount,
+  pieceRange,
+  verifyList,
+  verifyPiece,
+} from "./blob.ts"
+import type {Bytes} from "./blob.ts"
 import Dup from "./dup.ts"
+import * as frame from "./frame.ts"
 import Get from "./get.ts"
 import Ham, {trimGraph} from "./ham.ts"
 import SEA from "./sea.ts"
 import Store from "./store.ts"
 import * as utils from "./utils.ts"
 import type {
+  BlobRequest,
   Graph,
   GraphNode,
   WireMessage,
@@ -18,6 +33,7 @@ import type {
   ListenMap,
   HolsterOptions,
   GraphValue,
+  StoreOptions,
 } from "./schemas.ts"
 
 // Unified WebSocket type that works for both Node.js ws and browser WebSocket
@@ -48,6 +64,17 @@ const HEAP_THRESHOLD = 0.75
 // A browser that stores data in IndexedDB drops what hasn't been read or
 // written for this long from memory, since it can be read back when needed.
 const IDLE_TIME = 60000
+// How many blob requests from one connection are answered at once. Blob
+// messages skip the rate limit, so this is what bounds them.
+const MAX_ANSWERING = 8
+// How many blob requests a peer keeps in flight on one connection.
+const MAX_ASKING = 4
+// How long a peer has to answer a blob request.
+const BLOB_TIMEOUT = 10000
+// The largest blob a relay accepts, unless maxBlobSize is set.
+const MAX_BLOB_SIZE = 4 * 1024 ** 3
+// Room for the JSON in a binary frame, beside its bytes.
+const FRAME_JSON_SIZE = 1024
 
 if (typeof globalThis.WebSocket === "undefined" && wsModule) {
   globalThis.WebSocket = wsModule.WebSocket as unknown as typeof WebSocket
@@ -163,13 +190,13 @@ const safeJSONParse = (
 }
 
 const validateMessage = (
-  data: string | Buffer,
+  data: string | Buffer | ArrayBuffer,
   maxSize = 1024 * 1024,
 ): {valid: boolean; error?: string} => {
   if (typeof data === "string" && data.length > maxSize) {
     return {valid: false, error: "Message too large"}
   }
-  if (Buffer.isBuffer && Buffer.isBuffer(data) && data.length > maxSize) {
+  if (typeof data !== "string" && data.byteLength > maxSize) {
     return {valid: false, error: "Message too large"}
   }
   return {valid: true}
@@ -233,6 +260,19 @@ const createRetryHandler = (maxRetries = 5) => {
 
 export interface WireAPI {
   get: (lex: Lex, cb: (msg: WireMessage) => void, _opt?: WireOptions) => void
+  // Stores bytes in the local blob store and returns their root.
+  blob: (bytes: Bytes) => Promise<string>
+  // Reads bytes from start to end of a blob, fetching the pieces that aren't
+  // stored here, and resolves with them, or null when the range isn't in the
+  // blob or no relay could supply it.
+  read: (root: string, start: number, end: number) => Promise<Uint8Array | null>
+  // Resolves with how much of a blob is stored here, from 0 to 100. With a
+  // callback, calls it now and each time a piece is stored, and returns a
+  // function that stops it.
+  progress: {
+    (root: string): Promise<number>
+    (root: string, cb: (percent: number) => void): () => void
+  }
   // created lists any souls in data that the caller has just made up (see
   // check).
   put: (
@@ -250,16 +290,391 @@ export interface WireAPI {
 export type LegacyData = Record<string, Record<string, GraphValue>>
 
 const Wire = (opt: HolsterOptions): WireAPI => {
-  const options: HolsterOptions = {...opt}
+  // Wire adds options of its own, so the caller's are copied.
+  const options: HolsterOptions & Pick<StoreOptions, "blobUsage"> = {...opt}
   // Browsers keep their data in IndexedDB unless indexedDB is false.
   if (options.indexedDB === undefined) {
     options.indexedDB = !isNode && typeof indexedDB !== "undefined"
   }
   const dup = Dup()
-  const store = Store(options as never)
+  // A blob counts towards its owner's storage while they refer to it, see
+  // blobs.ts.
+  options.blobUsage = (owner, bytes) => {
+    if (!options.userLimit) return
+
+    userStorage.set(owner, Math.max(0, (userStorage.get(owner) ?? 0) + bytes))
+    saveUserStorage()
+  }
+  const store = Store(options)
+  const maxBlobSize = options.maxBlobSize ?? MAX_BLOB_SIZE
   // Keyed by soul, so these have no prototype (see utils.obj.own).
   const graph: Graph = Object.create(null)
   const queue: Record<string, (msg: WireMessage) => void> = {}
+
+  // A soul starting with & is a blob's, named by its root. Its node is
+  // answered from the blob store rather than the graph, and it can't be put.
+  const isBlob = (soul: unknown): soul is string =>
+    typeof soul === "string" && soul[0] === "&"
+
+  // Returns a blob's node, {size}, from the local blob store, or null when
+  // its size isn't known here.
+  const blobNode = async (soul: string): Promise<GraphNode | null> => {
+    const has = await store.blob.has(soul.slice(1))
+    if (!has || has.size === undefined) return null
+
+    return {_: {"#": soul, ">": {size: 0}}, size: has.size}
+  }
+
+  // How many blob requests from each connection are being answered.
+  const answering = new WeakMap<UnifiedWebSocket, number>()
+
+  // Returns a piece of a blob from the local blob store, or null when it
+  // isn't present.
+  const storedPiece = async (
+    root: string,
+    index: unknown,
+  ): Promise<Uint8Array | null> => {
+    const has = await store.blob.has(root)
+    if (!has || !Number.isInteger(index) || (index as number) < 0) return null
+    const i = index as number
+    if (!hasPiece(has.pieces, i)) return null
+
+    // A complete blob's bitmap is filled to the end of its last byte, so a
+    // piece past the end has to be checked against its size.
+    const start = i * PIECE_SIZE
+    if (start >= (has.size ?? Infinity)) return null
+
+    const end = Math.min(start + PIECE_SIZE, has.size ?? Infinity)
+    return store.blob.read(root, start, end)
+  }
+
+  // Answers a request for a blob's piece list or one of its pieces on the
+  // connection it came from, with the bytes in a binary frame.
+  const answerBlob = async (
+    msg: WireMessage,
+    ws: UnifiedWebSocket,
+  ): Promise<void> => {
+    const request = msg.blob
+    const reply = {
+      "#": dup.track(utils.text.random(9)),
+      "@": msg["#"],
+      blob: request,
+    }
+    const count = answering.get(ws) ?? 0
+    if (count >= MAX_ANSWERING) {
+      ws.send(JSON.stringify({...reply, err: "busy"}))
+      return
+    }
+
+    answering.set(ws, count + 1)
+    let bytes: Uint8Array | null = null
+    try {
+      const root = utils.obj.is(request) ? request!["#"] : null
+      if (typeof root === "string") {
+        bytes =
+          request!.list === true
+            ? await store.blob.list(root)
+            : await storedPiece(root, request!.piece)
+      }
+    } catch (err) {
+      console.log("error answering blob request:", err)
+    }
+    answering.set(ws, answering.get(ws)! - 1)
+    if (bytes) {
+      ws.send(frame.encode(reply, bytes))
+    } else {
+      ws.send(JSON.stringify({...reply, err: "not found"}))
+    }
+  }
+
+  // Blob requests waiting for their reply, by message id.
+  const blobReplies = new Map<
+    string,
+    (err: string | undefined, bytes: Uint8Array | null) => void
+  >()
+
+  // Passes a reply to the blob request waiting for it.
+  const blobReply = (msg: WireMessage, bytes: Uint8Array | null): void => {
+    const waiting = blobReplies.get(msg["@"]!)
+    if (waiting) waiting(msg.err, bytes)
+  }
+
+  // Sends a blob request on a connection, and resolves with the bytes in its
+  // reply, or null when the peer doesn't have them or doesn't answer in time.
+  // A busy peer is asked again after a while.
+  const requestBlob = (
+    ws: UnifiedWebSocket,
+    request: BlobRequest,
+  ): Promise<Uint8Array | null> =>
+    new Promise(resolve => {
+      const giveUp = Date.now() + (isTestEnv ? 1000 : BLOB_TIMEOUT)
+      let delay = 100
+      const ask = (): void => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          resolve(null)
+          return
+        }
+
+        const id = dup.track(utils.text.random(9))
+        const timer = setTimeout(() => {
+          blobReplies.delete(id)
+          resolve(null)
+        }, giveUp - Date.now())
+        blobReplies.set(id, (err, bytes) => {
+          clearTimeout(timer)
+          blobReplies.delete(id)
+          if (err === "busy" && Date.now() + delay < giveUp) {
+            setTimeout(ask, delay)
+            delay = Math.min(delay * 2, 1000)
+            return
+          }
+
+          resolve(err ? null : bytes)
+        })
+        ws.send(JSON.stringify({"#": id, blob: request}))
+      }
+      ask()
+    })
+
+  type Ask = (requests: BlobRequest[]) => Promise<Uint8Array | null>[]
+
+  // Each connection's requester, see requester.
+  const requesters = new WeakMap<UnifiedWebSocket, Ask>()
+
+  // Returns a function that queues blob requests on a connection, keeping at
+  // most MAX_ASKING in flight on it, shared by everything asking. Each call's
+  // requests wait in their own queue, and the queues take turns, so a short
+  // read isn't held up behind a long one. It returns a promise for each
+  // request's bytes.
+  const requester = (ws: UnifiedWebSocket): Ask => {
+    if (requesters.has(ws)) return requesters.get(ws)!
+
+    type Waiting = {
+      request: BlobRequest
+      resolve: (bytes: Uint8Array | null) => void
+    }
+    const turns: Waiting[][] = []
+    let asking = 0
+    const next = (): void => {
+      while (asking < MAX_ASKING && turns.length > 0) {
+        const queue = turns.shift()!
+        const {request, resolve} = queue.shift()!
+        if (queue.length > 0) turns.push(queue)
+        asking++
+        requestBlob(ws, request).then(bytes => {
+          asking--
+          resolve(bytes)
+          next()
+        })
+      }
+    }
+    const ask: Ask = requests => {
+      const queue: Waiting[] = []
+      const replies = requests.map(
+        request =>
+          new Promise<Uint8Array | null>(resolve =>
+            queue.push({request, resolve}),
+          ),
+      )
+      if (queue.length > 0) {
+        turns.push(queue)
+        next()
+      }
+      return replies
+    }
+    requesters.set(ws, ask)
+    return ask
+  }
+
+  // Listeners for how much of each blob is stored here, by root.
+  const progressing = new Map<string, Set<(percent: number) => void>>()
+
+  // Returns how much of a blob is stored here, as a whole number from 0 to
+  // 100, which is only 100 once every piece is.
+  const progress = async (root: string): Promise<number> => {
+    const list = await store.blob.list(root)
+    if (!list) return 0
+
+    const count = listCount(list)
+    if (count === 0) return 100
+
+    const {pieces} = (await store.blob.has(root))!
+    let present = 0
+    for (let i = 0; i < count; i++) {
+      if (hasPiece(pieces, i)) present++
+    }
+    return Math.floor((present * 100) / count)
+  }
+
+  // Writes a checked piece to the blob store, and tells anything listening
+  // for the blob's progress.
+  const writePiece = async (
+    root: string,
+    index: number,
+    bytes: Uint8Array,
+  ): Promise<void> => {
+    await store.blob.write(root, index, bytes)
+    const listeners = progressing.get(root)
+    if (!listeners) return
+
+    const percent = await progress(root)
+    listeners.forEach(cb => cb(percent))
+  }
+
+  // Piece lists and pieces being fetched, by root and index, so reads needing
+  // the same one share a request.
+  const fetching = new Map<string, Promise<unknown>>()
+
+  // Fetches a blob's piece list from a connection, and resolves with it once
+  // it's checked against the root, or null. The blob isn't started with it,
+  // so a relay can check its size first.
+  const fetchList = (
+    ws: UnifiedWebSocket,
+    root: string,
+  ): Promise<Uint8Array | null> => {
+    const key = `${root}:list`
+    if (fetching.has(key)) {
+      return fetching.get(key) as Promise<Uint8Array | null>
+    }
+
+    const [reply] = requester(ws)([{"#": root, list: true}])
+    const listed = reply!
+      .then(async bytes => {
+        if (!bytes || !(await verifyList(root, bytes))) return null
+
+        // Copied, so the frame it arrived in isn't kept.
+        return new Uint8Array(bytes)
+      })
+      .finally(() => fetching.delete(key))
+    fetching.set(key, listed)
+    return listed
+  }
+
+  // Fetches pieces of a blob from a connection, checking and storing each
+  // one, and resolves once they're all done, whether or not they arrived.
+  const fetchPieces = async (
+    ws: UnifiedWebSocket,
+    root: string,
+    list: Uint8Array,
+    indices: number[],
+  ): Promise<void> => {
+    const key = (index: number): string => `${root}:${index}`
+    const missing = indices.filter(index => !fetching.has(key(index)))
+    const replies = requester(ws)(missing.map(piece => ({"#": root, piece})))
+    missing.forEach((index, i) => {
+      const stored = replies[i]!.then(async bytes => {
+        if (!bytes || !(await verifyPiece(list, index, bytes))) return
+
+        await writePiece(root, index, bytes)
+      })
+        .catch(err => console.log("error storing blob piece:", err))
+        .finally(() => fetching.delete(key(index)))
+      fetching.set(key(index), stored)
+    })
+    await Promise.all(indices.map(index => fetching.get(key(index))))
+  }
+
+  // The connections a read asks, in order, which a client sets to its open
+  // relays.
+  let readFrom = (): UnifiedWebSocket[] => []
+
+  // Fetches a blob a put refers to from the connection the put came from,
+  // unless it's complete here, and returns an error when it can't be fetched,
+  // it's larger than maxBlobSize, or it would take one of its owners over
+  // their storage limit.
+  const fetchBlob = async (
+    ws: UnifiedWebSocket,
+    root: string,
+    owners: Set<string>,
+  ): Promise<string | null> => {
+    const list = (await store.blob.list(root)) ?? (await fetchList(ws, root))
+    if (!list) return `error blob ${root} couldn't be fetched`
+
+    // The list gives the blob's size to within a piece, and its last piece
+    // gives the rest.
+    const count = listCount(list)
+    const size =
+      (await store.blob.has(root))?.size ??
+      (count === 0 ? 0 : (count - 1) * PIECE_SIZE + 1)
+    const tooLarge = `error blob ${root} is larger than ${maxBlobSize} bytes`
+    if (size > maxBlobSize) return tooLarge
+
+    // A blob counts once towards each owner of a rel to it, so only an owner
+    // who doesn't refer to it yet has it added.
+    for (const owner of owners) {
+      if (!options.userLimit || !owner) continue
+
+      const {owned} = await store.blob.ref(root, owner, 0)
+      const limit = userLimits.get(owner) ?? defaultLimit
+      if (owned === 0 && (userStorage.get(owner) ?? 0) + size > limit) {
+        return `error blob ${root} would take its owner over their storage limit`
+      }
+    }
+
+    await store.blob.start(root, list)
+    // Pieces another put is already fetching are waited for, and any it
+    // didn't get are asked for again here.
+    for (let tries = 0; tries < 2; tries++) {
+      const {pieces} = (await store.blob.has(root))!
+      const missing = [...Array(count).keys()].filter(i => !hasPiece(pieces, i))
+      if (missing.length === 0) break
+
+      await fetchPieces(ws, root, list, missing)
+    }
+    if ((await progress(root)) !== 100) {
+      return `error blob ${root} couldn't be fetched`
+    }
+    if ((await store.blob.has(root))!.size! > maxBlobSize) return tooLarge
+
+    return null
+  }
+
+  // A relay only takes a rel to a blob once it has the whole blob, which it
+  // fetches from the connection the put came from. Where a property needs a
+  // signature, it's checked first, so an unsigned put can't make a relay
+  // download anything. Returns an error when a blob can't be taken, so the
+  // put isn't applied.
+  const holdBlobs = async (
+    data: Graph,
+    ws: UnifiedWebSocket,
+  ): Promise<string | null> => {
+    // The owners of the rels to each blob, by root.
+    const owners = new Map<string, Set<string>>()
+    for (const [soul, node] of Object.entries(data)) {
+      if (!utils.obj.is(node) || !utils.obj.is(node._)) continue
+
+      // The root each blob rel refers to, by key.
+      const rels = new Map<string, string>()
+      for (const key of Object.keys(node)) {
+        const id = utils.rel.is(node[key])
+        if (key !== "_" && isBlob(id)) rels.set(key, id.slice(1))
+      }
+      if (rels.size === 0) continue
+
+      // Ham.mix drops a property without the signature it needs, so a blob
+      // isn't fetched for it.
+      const own = utils.obj.own(node, utils.userPublicKey)
+      const pub = typeof own === "string" ? own : ""
+      if (pub || options.secure || soul[0] === "~") {
+        if (!pub) continue
+
+        const keys = [...rels.keys()]
+        const signed = await SEA.verifyProperties(soul, node, keys, pub, false)
+        for (const key of keys) if (!signed.has(key)) rels.delete(key)
+      }
+      for (const root of rels.values()) {
+        if (!owners.has(root)) owners.set(root, new Set())
+        owners.get(root)!.add(pub)
+      }
+    }
+
+    for (const [root, rootOwners] of owners) {
+      const err = await fetchBlob(ws, root, rootOwners)
+      if (err) return err
+    }
+    return null
+  }
+
   const listen: ListenMap = Object.create(null)
 
   const pendingReferences = new Set<string>()
@@ -532,6 +947,19 @@ const Wire = (opt: HolsterOptions): WireAPI => {
 
     const put: Graph = {}
     for (const [soul, node] of Object.entries(msg.put)) {
+      // A blob's node is never in the graph, so it's passed on as it is when
+      // its size is one a blob can have, and as null otherwise.
+      if (isBlob(soul)) {
+        const size = utils.obj.is(node)
+          ? (node as Record<string, unknown>).size
+          : undefined
+        put[soul] =
+          Number.isSafeInteger(size) && (size as number) >= 0
+            ? node
+            : (null as never)
+        continue
+      }
+
       const current = utils.obj.own(graph, soul)
       if (!utils.obj.is(node) || !current) {
         put[soul] = null as never
@@ -577,7 +1005,13 @@ const Wire = (opt: HolsterOptions): WireAPI => {
       )
     }
 
-    use([msg.get["#"]])
+    const soul = msg.get["#"]
+    if (isBlob(soul)) {
+      blobNode(soul).then(node => reply(node ? {[soul]: node} : undefined))
+      return
+    }
+
+    use([soul])
     const ack = Get(msg.get, graph)
     if (ack) {
       reply(ack)
@@ -587,10 +1021,46 @@ const Wire = (opt: HolsterOptions): WireAPI => {
     store.get(msg.get, (err, ack) => reply(ack, err))
   }
 
+  // from is the connection a put arrived on, which a relay fetches the blobs
+  // it refers to from, and answers on.
   const put = async (
     msg: {put: Graph; "#": string},
     send: (msg: string) => void,
+    from?: UnifiedWebSocket,
   ): Promise<void> => {
+    // A blob's node only comes from the blob store, so it's never put.
+    for (const soul of Object.keys(msg.put)) {
+      if (isBlob(soul)) delete msg.put[soul]
+    }
+    if (Object.keys(msg.put).length === 0) return
+
+    // Fetching blobs can take longer than a relay remembers where a message
+    // came from, so it answers on the put's connection directly.
+    const reply =
+      isServer && from
+        ? (data: string): void => {
+            if (from.readyState === WebSocket.OPEN) from.send(data)
+          }
+        : send
+    if (isServer && from) {
+      let err: string | null = null
+      try {
+        err = await holdBlobs(msg.put, from)
+      } catch (error) {
+        err = `error fetching blobs: ${error}`
+      }
+      if (err) {
+        reply(
+          JSON.stringify({
+            "#": dup.track(utils.text.random(9)),
+            "@": msg["#"],
+            err,
+          }),
+        )
+        return
+      }
+    }
+
     // Capture old graph sizes for user souls before Ham.mix updates graph in place.
     const oldGraphBytes: Record<string, number> = {}
     if (options.userLimit) {
@@ -631,13 +1101,23 @@ const Wire = (opt: HolsterOptions): WireAPI => {
           () => put({put: update.defer, "#": msg["#"]}, send),
           update.wait,
         )
+      } else if (isServer && from) {
+        // A relay answers a put it already has too, so a writer that sends a
+        // put again knows it arrived.
+        reply(
+          JSON.stringify({
+            "#": dup.track(utils.text.random(9)),
+            "@": msg["#"],
+            err: null,
+          }),
+        )
       }
       return
     }
 
     const finish = (err?: string | null): void => {
       if (err) console.warn("store.put", err)
-      send(
+      reply(
         JSON.stringify({
           "#": dup.track(utils.text.random(9)),
           "@": msg["#"],
@@ -687,6 +1167,32 @@ const Wire = (opt: HolsterOptions): WireAPI => {
     }
   }
 
+  // Gets a blob's node from the local blob store, or asks peers when it isn't
+  // known here. Their reply isn't stored, see put.
+  const getBlob = async (
+    lex: Lex,
+    cb: (msg: WireMessage) => void,
+    send: (msg: string) => {err?: string} | void,
+    opts: WireOptions,
+  ): Promise<void> => {
+    const soul = lex["#"]
+    const node = await blobNode(soul)
+    if (node || opts?.put) {
+      cb({put: {[soul]: node}} as WireMessage)
+      return
+    }
+
+    const track = utils.text.random(9)
+    queue[track] = cb
+    pendingTimeouts.set(track, lex)
+    const sent = send(JSON.stringify({"#": dup.track(track), get: lex}))
+    if (sent && sent.err) {
+      cb({err: sent.err})
+      delete queue[track]
+      pendingTimeouts.delete(track)
+    }
+  }
+
   const getWithCallback = (
     lex: Lex,
     cb: (msg: WireMessage) => void,
@@ -695,10 +1201,15 @@ const Wire = (opt: HolsterOptions): WireAPI => {
   ): void => {
     if (!cb) return
 
+    const opts = _opt || {}
+    if (isBlob(lex["#"])) {
+      getBlob(lex, cb, send, opts)
+      return
+    }
+
     checkMemory()
     use([lex["#"]])
 
-    const opts = _opt || {}
     const fast = opts.fast || (!lex["."] && hasNode.has(lex["#"]))
     const ack = Get(lex, graph, fast)
     const track = utils.text.random(9)
@@ -834,7 +1345,103 @@ const Wire = (opt: HolsterOptions): WireAPI => {
         }
         getWithCallback(lex, cb, send, _opt)
       },
+      // Stores bytes, a Uint8Array or a Blob, in the local blob store and
+      // returns their root. A Blob is read a piece at a time, once to hash it
+      // and again to store it, so it's never held in memory.
+      blob: async bytes => {
+        const {root, list, size} = await hash(bytes)
+        // Nothing refers to it until a rel to it is written.
+        await store.blob.start(root, list)
+        for (let i = 0; i < pieceCount(size); i++) {
+          await writePiece(root, i, await piece(bytes, i))
+        }
+        return root
+      },
+      read: async (root, start, end) => {
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+          return null
+        }
+        if (start < 0 || end < start) return null
+        if (start === end) return new Uint8Array(0)
+
+        const [first, last] = pieceRange(start, end)
+        // The piece list is checked against the root, so unlike a size from
+        // a relay it's known to be right. A range past its last piece, or
+        // past the blob's size once its last piece is stored, isn't asked
+        // for.
+        const inBlob = async (list: Uint8Array): Promise<boolean> => {
+          if (last >= listCount(list)) return false
+
+          const has = await store.blob.has(root)
+          return has!.size === undefined || end <= has!.size
+        }
+        const missing = async (): Promise<number[]> => {
+          const has = await store.blob.has(root)
+          const indices: number[] = []
+          for (let i = first; i <= last; i++) {
+            if (!hasPiece(has!.pieces, i)) indices.push(i)
+          }
+          return indices
+        }
+
+        try {
+          let list = await store.blob.list(root)
+          if (list && !(await inBlob(list))) return null
+
+          let needed = list ? await missing() : null
+          for (const ws of readFrom()) {
+            if (needed?.length === 0) break
+
+            if (!list) {
+              list = await fetchList(ws, root)
+              if (!list) continue
+
+              await store.blob.start(root, list)
+              if (!(await inBlob(list))) return null
+
+              needed = await missing()
+            }
+            await fetchPieces(ws, root, list, needed!)
+            needed = await missing()
+          }
+          // The last piece gives the blob's size, which the range is checked
+          // against again.
+          if (needed?.length !== 0 || !(await inBlob(list!))) return null
+
+          return await store.blob.read(root, start, end)
+        } catch (err) {
+          console.log("error reading blob:", err)
+          return null
+        }
+      },
+      progress: ((root: string, cb?: (percent: number) => void) => {
+        if (!cb) return progress(root)
+
+        // Pieces are stored at the same time, so their percentages can
+        // arrive out of order. A listener is only told one higher than the
+        // last.
+        let told = -1
+        const tell = (percent: number): void => {
+          if (percent <= told) return
+
+          told = percent
+          cb(percent)
+        }
+        if (!progressing.has(root)) progressing.set(root, new Set())
+        progressing.get(root)!.add(tell)
+        progress(root).then(tell)
+        return () => {
+          const listeners = progressing.get(root)!
+          listeners.delete(tell)
+          if (listeners.size === 0) progressing.delete(root)
+        }
+      }) as WireAPI["progress"],
       put: async (data, cb, created) => {
+        if (Object.keys(data).some(isBlob)) {
+          if (cb) cb("error a blob's soul can't be put")
+          return
+        }
+
         const oldGraphBytes: Record<string, number> = {}
         if (options.userLimit) {
           for (const [soul, node] of Object.entries(data)) {
@@ -959,6 +1566,11 @@ const Wire = (opt: HolsterOptions): WireAPI => {
         Array.from((wss as {clients: Set<WebSocket>}).clients || [])
     }
 
+    // The largest binary frame a relay takes: a piece, or the piece list of
+    // the largest blob it accepts, with room for the frame's JSON.
+    const maxFrameSize =
+      Math.max(PIECE_SIZE, listSize(maxBlobSize)) + FRAME_JSON_SIZE
+
     // Which client each message came from, so an answer to it goes back only
     // to that client rather than to every connected client.
     const origins = new Map<string, {ws: WebSocket; at: number}>()
@@ -1052,24 +1664,53 @@ const Wire = (opt: HolsterOptions): WireAPI => {
 
       ws.on?.("message", ((...args: unknown[]) => {
         const data = args[0] as Buffer
-        const isBinary = args[1] as boolean
-        const validation = validateMessage(data, options.maxMessageSize)
+        const isBinary = args[1] as boolean | undefined
+        // Binary frames carry a blob's bytes, everything else is JSON. Node's
+        // websocket server says which a message is, mock-socket doesn't.
+        const binary = isBinary ?? typeof data !== "string"
+        // maxMessageSize is for graph messages. A binary frame holds a piece
+        // or a piece list, so it's checked against the larger of those.
+        const validation = validateMessage(
+          data,
+          binary ? maxFrameSize : options.maxMessageSize,
+        )
         if (!validation.valid) {
           console.warn(`Invalid message: ${validation.error}`)
           ws.send(JSON.stringify({error: validation.error}))
           return
         }
 
-        const parseResult = safeJSONParse(data, options.maxMessageSize)
-        if (!parseResult.success) {
-          console.warn(`JSON parse error: ${parseResult.error}`)
-          ws.send(JSON.stringify({error: "Invalid JSON"}))
-          return
+        let msg: WireMessage
+        let bytes: Uint8Array | null = null
+        if (binary) {
+          const decoded = frame.decode(data)
+          if (!decoded) {
+            ws.send(JSON.stringify({error: "Invalid frame"}))
+            return
+          }
+          msg = decoded.msg as WireMessage
+          bytes = decoded.bytes
+        } else {
+          const parseResult = safeJSONParse(data, options.maxMessageSize)
+          if (!parseResult.success) {
+            console.warn(`JSON parse error: ${parseResult.error}`)
+            ws.send(JSON.stringify({error: "Invalid JSON"}))
+            return
+          }
+          msg = parseResult.data!
         }
-
-        const msg = parseResult.data!
+        if (!utils.obj.is(msg)) return
         if (!msg["#"]) return // Incoming messages must have '#'
         if (dup.check(msg["#"])) return
+
+        // Blob messages go to and from this connection only, and are bounded
+        // by how many are answered at once rather than by the rate limit.
+        if (msg.blob) {
+          dup.track(msg["#"])
+          if (msg["@"]) blobReply(msg, bytes)
+          else answerBlob(msg, ws)
+          return
+        }
 
         const delay = rateLimiter.getDelay(clientId)
         if (delay > 0) {
@@ -1101,7 +1742,7 @@ const Wire = (opt: HolsterOptions): WireAPI => {
           origins.set(msg["#"]!, {ws: ws as WebSocket, at: Date.now()})
 
           if (msg.get) get(msg as never, send)
-          if (msg.put) await put(msg as never, send)
+          if (msg.put) await put(msg as never, send, ws)
 
           // An answer to this relay's own request stops here, and anything
           // else is passed on.
@@ -1129,6 +1770,10 @@ const Wire = (opt: HolsterOptions): WireAPI => {
 
   // Browser logic
   const peers: WebSocket[] = []
+  readFrom = () =>
+    peers.filter(
+      peer => peer.readyState === WebSocket.OPEN,
+    ) as UnifiedWebSocket[]
   let clientThrottled = false
   let throttleUntil = 0
   let messageQueue: string[] = []
@@ -1136,10 +1781,23 @@ const Wire = (opt: HolsterOptions): WireAPI => {
   // In a browser with IndexedDB, the souls written while offline are listed
   // in localStorage. Their data is already in the store, so it can still be
   // sent if the app restarts before it's back online. The list is cleared
-  // once every write made offline has been sent.
+  // once every write made offline has been sent, and every write that refers
+  // to a blob has been acknowledged.
   const offlineKey = "holster-offline-" + options.file
   const keepOffline = !!options.indexedDB && typeof localStorage !== "undefined"
   const unsent = new Set<string>()
+  // Writes that refer to blobs, by message id, until a relay acknowledges
+  // them. A relay only does once it has fetched the blobs, which can take a
+  // while, so they're sent again if the connection drops first.
+  const unacknowledged = new Map<string, string>()
+  const refersToBlob = (put: Graph): boolean =>
+    Object.values(put).some(
+      node =>
+        utils.obj.is(node) &&
+        Object.values(node).some(value =>
+          isBlob(utils.rel.is(value as GraphValue)),
+        ),
+    )
   let loadingOffline = 0
   const offlineSouls = (): string[] => {
     try {
@@ -1222,6 +1880,8 @@ const Wire = (opt: HolsterOptions): WireAPI => {
     const msg = JSON.parse(data) as WireMessage
     const trackId = msg["#"]
 
+    const blobs = !!msg.put && refersToBlob(msg.put)
+    if (blobs) unacknowledged.set(trackId!, data)
     // Hold offline PUTs separately so they don't block GET messages behind
     // them. They'll be flushed back to the front of the queue on reconnect.
     if (!sent && msg.put) {
@@ -1230,6 +1890,10 @@ const Wire = (opt: HolsterOptions): WireAPI => {
         unsent.add(data)
         listOffline(Object.keys(msg.put))
       }
+    } else if (sent && blobs && keepOffline) {
+      // Kept listed until it's acknowledged.
+      unsent.add(data)
+      listOffline(Object.keys(msg.put!))
     } else if (sent && keepOffline && unsent.delete(data)) {
       clearOffline()
     }
@@ -1358,6 +2022,8 @@ const Wire = (opt: HolsterOptions): WireAPI => {
     const retryHandler = createRetryHandler(Infinity)
     const start = (): void => {
       let ws: WebSocket | null = new WebSocket(peer)
+      // Binary frames arrive as an ArrayBuffer rather than a Blob.
+      ws.binaryType = "arraybuffer"
       peers.push(ws)
 
       ws.onclose = () => {
@@ -1365,6 +2031,11 @@ const Wire = (opt: HolsterOptions): WireAPI => {
           peers.splice(peers.indexOf(ws), 1)
         }
         ws = null
+        // Writes no relay has acknowledged are sent again once a connection
+        // opens.
+        for (const data of unacknowledged.values()) {
+          if (!offlinePuts.includes(data)) offlinePuts.push(data)
+        }
 
         if (retryHandler.shouldRetry()) {
           const delay = isTestEnv ? 50 : retryHandler.getDelay()
@@ -1390,9 +2061,24 @@ const Wire = (opt: HolsterOptions): WireAPI => {
       }
 
       ws.onmessage = async (m: MessageEvent) => {
-        const msg = JSON.parse(m.data as string) as WireMessage
+        // Binary frames carry a blob's bytes, everything else is JSON.
+        const decoded =
+          typeof m.data === "string"
+            ? {msg: JSON.parse(m.data), bytes: null}
+            : frame.decode(m.data as ArrayBuffer)
+        const msg = decoded?.msg as WireMessage
+        const bytes = decoded?.bytes ?? null
+        if (!utils.obj.is(msg)) return
         if (!msg["#"]) return // Incoming messages must have '#'
         if (dup.check(msg["#"])) return
+
+        // Blob messages go to and from this connection only.
+        if (msg.blob) {
+          dup.track(msg["#"])
+          if (msg["@"]) blobReply(msg, bytes)
+          else answerBlob(msg, ws as UnifiedWebSocket)
+          return
+        }
 
         if (msg.throttle && msg.err) {
           console.log(`Server throttling: ${msg.err}`)
@@ -1455,6 +2141,15 @@ const Wire = (opt: HolsterOptions): WireAPI => {
         }
 
         const id = msg["@"]
+        const acknowledged = unacknowledged.get(id!)
+        if (acknowledged) {
+          // A relay's error is final, so the write isn't sent again either
+          // way.
+          if (msg.err) console.log("error putting data:", msg.err)
+          unacknowledged.delete(id!)
+          offlinePuts = offlinePuts.filter(data => data !== acknowledged)
+          if (keepOffline && unsent.delete(acknowledged)) clearOffline()
+        }
         const cb = queue[id!]
         if (cb) {
           delete (msg as {"#"?: string})["#"]

@@ -136,6 +136,11 @@ function summarise(runs) {
     diskBytes: of(run => run.disk.bytes),
     diskFiles: of(run => run.disk.files),
     verified: `${Math.min(...runs.map(run => run.verify.matched))}/${runs[0].verify.sampled}`,
+    // A media scenario's read back is timed too.
+    ...(runs[0].verify.readMs !== undefined && {
+      readMs: of(run => run.verify.readMs),
+      readPeakRss: of(run => run.verify.peakRss),
+    }),
   }
 }
 
@@ -173,6 +178,54 @@ function environment() {
 const mb = bytes => (bytes / 1024 ** 2).toFixed(1)
 const ms = value => value.toFixed(2)
 
+// Prints rows as columns padded to the widest cell.
+function printRows(rows) {
+  const widths = rows[0].map((_, i) =>
+    Math.max(...rows.map(row => row[i].length)),
+  )
+  for (const row of rows) {
+    console.log(row.map((cell, i) => cell.padEnd(widths[i])).join("  "))
+  }
+}
+
+// Media scenarios store one file, so they're measured in MB a second, for
+// writing and for reading back, rather than writes a second.
+function printMediaTable(results) {
+  const media = Object.entries(results).filter(
+    ([name]) => scenarios[name].media,
+  )
+  if (media.length === 0) return
+
+  const rate = (size, ms) => (size / 1024 ** 2 / (ms / 1000)).toFixed(1)
+  console.log("")
+  printRows([
+    [
+      "scenario",
+      "library",
+      "write MB/s",
+      "read MB/s",
+      "disk MB",
+      "files",
+      "write RSS MB",
+      "read RSS MB",
+      "verified",
+    ],
+    ...media.flatMap(([name, byLib]) =>
+      Object.entries(byLib).map(([lib, r]) => [
+        name,
+        lib,
+        rate(scenarios[name].media, r.totalMs),
+        rate(scenarios[name].media, r.readMs),
+        mb(r.diskBytes),
+        r.diskFiles.toString(),
+        mb(r.peakRss),
+        mb(r.readPeakRss),
+        r.verified + (r.failures ? ` (${r.failures} failed)` : ""),
+      ]),
+    ),
+  ])
+}
+
 function printTable(results) {
   const rows = [
     [
@@ -188,28 +241,25 @@ function printTable(results) {
       "peak RSS MB",
       "verified",
     ],
-    ...Object.entries(results).flatMap(([name, byLib]) =>
-      Object.entries(byLib).map(([lib, r]) => [
-        name,
-        lib,
-        Math.round(r.writesPerSecond).toString(),
-        (r.totalMs / 1000).toFixed(2),
-        ms(r.latencyMs.p50),
-        ms(r.latencyMs.p95),
-        ms(r.latencyMs.p99),
-        mb(r.diskBytes),
-        r.diskFiles.toString(),
-        mb(r.peakRss),
-        r.verified + (r.failures ? ` (${r.failures} failed)` : ""),
-      ]),
-    ),
+    ...Object.entries(results)
+      .filter(([name]) => !scenarios[name].media)
+      .flatMap(([name, byLib]) =>
+        Object.entries(byLib).map(([lib, r]) => [
+          name,
+          lib,
+          Math.round(r.writesPerSecond).toString(),
+          (r.totalMs / 1000).toFixed(2),
+          ms(r.latencyMs.p50),
+          ms(r.latencyMs.p95),
+          ms(r.latencyMs.p99),
+          mb(r.diskBytes),
+          r.diskFiles.toString(),
+          mb(r.peakRss),
+          r.verified + (r.failures ? ` (${r.failures} failed)` : ""),
+        ]),
+      ),
   ]
-  const widths = rows[0].map((_, i) =>
-    Math.max(...rows.map(row => row[i].length)),
-  )
-  for (const row of rows) {
-    console.log(row.map((cell, i) => cell.padEnd(widths[i])).join("  "))
-  }
+  if (rows.length > 1) printRows(rows)
 }
 
 const env = environment()
@@ -227,6 +277,9 @@ for (const name of names) {
   results[name] = {}
   runs[name] = {}
   for (const lib of libs) {
+    // Blobs are holster's, so a media scenario only runs for holster.
+    if (scenarios[name].libs && !scenarios[name].libs.includes(lib)) continue
+
     runs[name][lib] = []
     for (let i = 1; i <= repeat; i++) {
       process.stdout.write(`${name} ${lib} run ${i}/${repeat}... `)
@@ -237,7 +290,13 @@ for (const name of names) {
       const written = await runWorker("write", lib, name, runDir)
       written.verify = await runWorker("verify", lib, name, runDir)
       runs[name][lib].push(written)
-      console.log(`${Math.round(written.writesPerSecond)} writes/s`)
+      const size = scenarios[name].media
+      console.log(
+        size
+          ? `${(size / 1024 ** 2 / (written.totalMs / 1000)).toFixed(1)} MB/s written, ` +
+              `${(size / 1024 ** 2 / (written.verify.readMs / 1000)).toFixed(1)} MB/s read`
+          : `${Math.round(written.writesPerSecond)} writes/s`,
+      )
 
       if (!keep) await fs.rm(runDir, {recursive: true, force: true})
     }
@@ -247,6 +306,7 @@ for (const name of names) {
 
 console.log("")
 printTable(results)
+printMediaTable(results)
 
 const file = path.join(
   benchDir,

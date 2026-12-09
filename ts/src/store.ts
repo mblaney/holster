@@ -3,6 +3,10 @@
  * Provides get and put methods with filesystem or IndexedDB backend
  */
 
+import Blobs from "./blobs.ts"
+import type {BlobsInterface} from "./blobs.ts"
+import BlobStore, {memoryBackend} from "./blobstore.ts"
+import type {BlobBackend} from "./blobstore.ts"
 import Radisk from "./radisk.ts"
 import Radix from "./radix.ts"
 import * as utils from "./utils.ts"
@@ -241,6 +245,7 @@ const fileSystem = (opt: StoreOptions): FileSystemInterface => {
 }
 
 export interface StoreInterface {
+  blob: BlobsInterface
   trimCache: (before?: number) => void
   get: (lex: Lex, cb: (err?: string | null, graph?: Graph) => void) => void
   put: (graph: Graph, cb: (err?: string | null) => void) => void
@@ -252,11 +257,37 @@ export interface StoreInterface {
 const Store = (opt?: StoreOptions): StoreInterface => {
   const options = opt || {}
   options.file = String(options.file || "radata")
-  if (!options.store) options.store = fileSystem(options)
-  const radisk = Radisk(options as never)
+  // A store given in the options keeps blobs with its own blob backend, or
+  // in memory without one, so it decides where everything is kept. Otherwise
+  // they're kept beside radisk's files, see blobstore.ts.
+  const backend =
+    options.store &&
+    ((options.store as {blob?: BlobBackend}).blob ?? memoryBackend())
+  const blob = Blobs(
+    BlobStore(options, backend),
+    options.keepBlobs,
+    options.blobUsage,
+  )
+  // Radisk has options of its own, so the caller's aren't changed. It
+  // reports the rels to blobs it writes, see blobs.ts, and doesn't wait for
+  // a count, so its errors are logged here.
+  const radisk = Radisk({
+    ...options,
+    store: options.store ?? fileSystem(options),
+    ref: (root: string, owner: string, delta: number) => {
+      blob
+        .ref(root, owner, delta)
+        .catch(err => console.log("error counting blob reference:", err))
+    },
+  })
 
   return {
-    trimCache: radisk.trimCache,
+    blob,
+    // Drops what radisk and the blob store keep in memory, see wire.ts.
+    trimCache: before => {
+      radisk.trimCache(before)
+      blob.trimCache(before)
+    },
     get: (lex, cb) => {
       if (!lex || !utils.obj.is(lex)) {
         cb("lex required")

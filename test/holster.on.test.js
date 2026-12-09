@@ -330,6 +330,33 @@ describe("holster.on", () => {
     }, 10)
   })
 
+  // The node and the value being listened for can be created by the same
+  // put, so there's no later change for the listener to hear.
+  test("on fires when a put creates the node and value together", async () => {
+    const values = []
+    const objects = []
+    holster
+      .get("together")
+      .next("plain")
+      .next("x")
+      .on(data => values.push(data))
+    holster
+      .get("together")
+      .next("object")
+      .next("x")
+      .on(data => objects.push(data))
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    await holster.get("together").next("plain").put({x: "hi"})
+    await holster
+      .get("together")
+      .next("object")
+      .put({x: {y: 1}})
+    await new Promise(resolve => setTimeout(resolve, 200))
+    assert.deepEqual(values, ["hi"])
+    assert.deepEqual(objects, [{y: 1}])
+  })
+
   test("on with get after writing one property of a stored node - every property", async () => {
     const first = Holster({
       file: "test/holster.on.partial",

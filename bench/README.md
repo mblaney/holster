@@ -81,10 +81,19 @@ npm run bench:short -- --cpu 0-3
 | user-small-concurrent | 2,000 small records written by a user, 100 at a time              |
 | user-overwrite        | 200 records written by a user, each written 5 times               |
 | radisk-direct         | 10,000 small records' properties written to radisk, 100 at a time |
+| blob-1mb              | A 1 MB file stored as a blob by a user                            |
+| blob-30mb             | A 30 MB file stored as a blob by a user                           |
+| blob-300mb            | A 300 MB file stored as a blob by a user                          |
 
 The user scenarios create and log in a user before timing starts, so every
 write is signed. radisk-direct writes below the API, the way holster's store
 writes each property.
+
+The blob scenarios only run for holster. Each writes its file to disk before
+timing starts and puts it as a `Blob` backed by the file, as a server storing
+a download does, so the file is never held in memory. The second process
+reads it back 4 MB at a time, as a player does, timing only the reads, and
+checks every byte.
 
 ## Results
 
@@ -93,6 +102,10 @@ pinning, and the filesystem. The table gives each scenario's writes per
 second, total time, latency percentiles, data on disk, peak memory, and how
 many of the sampled records read back correctly. Numbers are the median of
 the repeated runs.
+
+The blob scenarios have a table of their own, since each is one write. It
+gives the MB a second written and read back, data on disk, peak memory while
+writing and while reading, and whether the file read back correctly.
 
 Every run is saved as JSON in `bench/results`, named with the date and any
 label, including each individual run alongside the medians.

@@ -11,6 +11,13 @@ const unit = String.fromCharCode(31)
 const group = String.fromCharCode(29)
 const record = String.fromCharCode(30)
 
+// Returns the root of the blob a stored value is a rel to, or null. A value
+// can be stored with its state and signature, as [value, state, sig].
+const blobRoot = value => {
+  const soul = utils.rel.is(value instanceof Array ? value[0] : value)
+  return soul && soul[0] === "&" ? soul.slice(1) : null
+}
+
 // Radisk provides access to a radix tree that is stored in the provided
 // opt.store interface
 const Radisk = opt => {
@@ -201,6 +208,21 @@ const Radisk = opt => {
         }
         save.mix(candidate || "!", save.start, u)
       },
+      // Writes a key from the batch into a file's tree. A rel to a blob that's
+      // added or replaced is reported to opt.ref, with the owner of the node
+      // it's in, which is the only place that sees the old and new values.
+      put: (disk, key, value) => {
+        const before = blobRoot(disk(key, value))
+        const after = blobRoot(value)
+        if (!opt.ref || before === after) return
+
+        const soul = key.slice(0, key.indexOf(enq))
+        const pubKey = soul + enq + utils.userPublicKey
+        const pub = rad(pubKey) ?? disk(pubKey)
+        const owner = (pub instanceof Array ? pub[0] : pub) || ""
+        if (before) opt.ref(before, owner, -1)
+        if (after) opt.ref(after, owner, 1)
+      },
       mix: (file, start, end) => {
         save.start = u
         // Use cache if available, otherwise parse from disk
@@ -225,7 +247,7 @@ const Radisk = opt => {
               return true
             }
 
-            disk(key, value)
+            save.put(disk, key, value)
           })
           radisk.write(file, disk, save.next)
         } else {
@@ -240,7 +262,7 @@ const Radisk = opt => {
                 return true
               }
 
-              disk(key, value)
+              save.put(disk, key, value)
             })
             // Populate the cache with this merge synchronously, before the
             // async store.put below even starts - a write's own merged
