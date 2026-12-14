@@ -461,6 +461,12 @@ const Holster = opt => {
         return
       }
 
+      // The chain starts at the blob itself, get("&<root>").
+      if (soul[0] === "&") {
+        cb(soul)
+        return
+      }
+
       const ctx = allctx.get(ctxid)
       wire.get(
         {"#": soul, ".": item},
@@ -493,9 +499,17 @@ const Holster = opt => {
         }
 
         // Top level keys are added to a root node so their values don't need
-        // to be objects.
+        // to be objects. A blob's soul, "&<root>", starts the chain at the
+        // blob itself.
         ctxid = utils.text.random()
-        allctx.set(ctxid, {chain: [{item: String(key), soul: "root"}], cb: cb})
+        allctx.set(ctxid, {
+          chain: [
+            String(key)[0] === "&"
+              ? {item: null, soul: String(key)}
+              : {item: String(key), soul: "root"},
+          ],
+          cb: cb,
+        })
         if (!cb) return awaitable(api(ctxid))
 
         const _done = done(ctxid)

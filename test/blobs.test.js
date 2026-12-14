@@ -160,6 +160,27 @@ describe("Blobs removal queue", () => {
     ])
   })
 
+  test("counts a blob for owners who referred to it before it was stored", async () => {
+    const store = BlobStore({}, memoryBackend())
+    const changes = []
+    const blobs = Blobs(store, false, (owner, bytes) =>
+      changes.push([owner, bytes]),
+    )
+    const data = bytes(10)
+    const {root, list} = await hash(data)
+    // Its size isn't known yet, so it counts nothing.
+    await blobs.ref(root, "alice", 1)
+    await blobs.ref(root, "", 1)
+    await blobs.start(root, list)
+    await blobs.write(root, 0, data)
+    await blobs.ref(root, "alice", -1)
+    assert.deepEqual(changes, [
+      ["alice", 0],
+      ["alice", 10],
+      ["alice", -10],
+    ])
+  })
+
   test("with keepBlobs, never queues anything", async () => {
     const store = BlobStore({}, memoryBackend())
     const blobs = Blobs(store, true)
@@ -937,6 +958,16 @@ describe("holster reading blobs", () => {
     )
   })
 
+  test("a chain can start at a blob's own soul", async () => {
+    const episode = await reader.get("episodes").next("one")
+    const soul = episode.audio["#"]
+    assert.deepEqual(await reader.get(soul), {size: data.length})
+    assert.deepEqual(await reader.get(soul).read(10, 20), data.subarray(10, 20))
+    assert.deepEqual(await reader.get(soul).read(), data)
+    assert.equal(await reader.get(soul).progress(), 100)
+    assert.equal(await reader.get("&missing").read(), null)
+  })
+
   test("read and progress are null where there's no blob", async () => {
     assert.equal(
       await reader.get("episodes").next("one").next("type").read(),
@@ -1057,26 +1088,28 @@ describe("relays holding puts that refer to blobs", () => {
     writes.close()
   })
 
-  test("a blob over maxBlobSize is refused before any pieces are sent", async () => {
+  test("a blob over maxBlobSize isn't fetched, but its put is applied", async () => {
     const data = bytes(3 * PIECE_SIZE)
     const {root} = await hash(data)
     const writes = await writer(url, await honest(data))
 
     const answer = await writes.put(utils.graph("three", {audio: rel(root)}))
-    assert.match(answer.err, /larger than/)
+    assert.equal(answer.err, null)
     assert.deepEqual(writes.pieces(), [])
-    assert.equal(await stored(relay, "three", "audio"), null)
+    assert.equal(await relay.progress(root), 0)
+    assert.deepEqual(await stored(relay, "three", "audio"), rel(root))
     writes.close()
   })
 
-  test("a blob over maxBlobSize by less than a piece is refused once it's fetched", async () => {
+  test("a blob over maxBlobSize by less than a piece is stored", async () => {
+    // The piece list only gives the size to within a piece.
     const data = bytes(PIECE_SIZE + 10)
     const {root} = await hash(data)
     const writes = await writer(url, await honest(data))
 
     const answer = await writes.put(utils.graph("four", {audio: rel(root)}))
-    assert.match(answer.err, /larger than/)
-    assert.equal(await stored(relay, "four", "audio"), null)
+    assert.equal(answer.err, null)
+    assert.equal(await relay.progress(root), 100)
     writes.close()
   })
 
@@ -1148,7 +1181,7 @@ describe("relays limiting blobs by owner", () => {
   const url = "ws://localhost:1302"
   fs.mkdirSync(dir, {recursive: true})
   // Each owner can store 1MB.
-  Wire({
+  const relay = Wire({
     file,
     wss: new Server(url),
     secure: true,
@@ -1189,10 +1222,86 @@ describe("relays limiting blobs by owner", () => {
     // The same blob again doesn't count again.
     assert.equal((await put("again", first)).err, null)
     await wait(50)
+    // Over the limit, the put is still applied, but the blob isn't fetched.
     const pieces = writes.pieces().length
-    const refused = await put("second", second)
-    assert.match(refused.err, /storage limit/)
+    assert.equal((await put("second", second)).err, null)
     assert.equal(writes.pieces().length, pieces, "no pieces asked for")
+    assert.equal(await relay.progress((await hash(second)).root), 0)
     writes.close()
+  })
+})
+
+describe("relays passing blobs on", () => {
+  const files = [
+    "test/blob-pass-relay",
+    "test/blob-pass-writer",
+    "test/blob-pass-reader",
+  ]
+  const url = "ws://localhost:1303"
+  const wss = new Server(url)
+  let connections = 0
+  const connected = new Promise(resolve =>
+    wss.on("connection", () => ++connections === 2 && resolve()),
+  )
+  // The relay stores no blobs, so it passes on every one that's read.
+  const relay = Holster({file: files[0], wss, maxBlobSize: 10})
+  const holder = Holster({file: files[1], peers: [url]})
+  const reader = Holster({file: files[2], peers: [url]})
+  const data = bytes(2 * PIECE_SIZE + 7)
+
+  after(() => {
+    for (const dir of files) {
+      fs.rmSync(dir, {recursive: true, force: true})
+      fs.rmSync(`${dir}-blobs`, {recursive: true, force: true})
+    }
+  })
+
+  test("a read gets a blob from the device that put it", async () => {
+    await connected
+    await holder.get("episodes").next("one").put({audio: data})
+    // The put can resolve before the relay has it.
+    let episode = null
+    while (!episode) {
+      episode = await reader.get("episodes").next("one")
+      if (!episode) await wait(20)
+    }
+    const soul = episode.audio["#"]
+
+    assert.deepEqual(await reader.get(soul), {size: data.length})
+    assert.deepEqual(
+      await reader.get(soul).read(PIECE_SIZE - 5, PIECE_SIZE + 5),
+      data.subarray(PIECE_SIZE - 5, PIECE_SIZE + 5),
+    )
+    assert.deepEqual(await reader.get(soul).read(), data)
+    assert.equal(await reader.get(soul).progress(), 100)
+    assert.equal(await relay.get(soul).progress(), 0)
+  })
+
+  test("pieces that don't match the blob's list aren't passed on", async () => {
+    const other = bytes(PIECE_SIZE + 3)
+    const {root} = await hash(other)
+    const good = await honest(other)
+    const writes = await writer(url, request =>
+      request.list ? good(request) : new Uint8Array(PIECE_SIZE),
+    )
+    await writes.put(utils.graph("bad", {audio: rel(root)}))
+
+    // Asked the way a reader would, the list is passed on but the piece isn't.
+    const socket = await connect(url)
+    const [list, piece] = await ask(
+      socket,
+      {"#": root, list: true},
+      {"#": root, piece: 0},
+    )
+    assert.ok(list.bytes)
+    assert.equal(piece.msg.err, "not found")
+    socket.close()
+    writes.close()
+  })
+
+  test("a blob nobody has reads as null", async () => {
+    const {root} = await hash(bytes(100))
+    assert.equal(await reader.get("&" + root), null)
+    assert.equal(await reader.get("&" + root).read(), null)
   })
 })

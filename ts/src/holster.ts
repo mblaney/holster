@@ -646,6 +646,12 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
         return
       }
 
+      // The chain starts at the blob itself, get("&<root>").
+      if (soul[0] === "&") {
+        cb(soul)
+        return
+      }
+
       const ctx = allctx.get(ctxid!)
       wire.get(
         {"#": soul, ".": item!},
@@ -694,9 +700,14 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
           ) as never
         }
 
+        // A blob's soul, "&<root>", starts the chain at the blob itself.
         ctxid = utils.text.random()
         allctx.set(ctxid, {
-          chain: [{item: String(key), soul: "root"}],
+          chain: [
+            String(key)[0] === "&"
+              ? {item: null, soul: String(key)}
+              : {item: String(key), soul: "root"},
+          ],
           cb: callback,
         })
         if (!callback) return awaitable(api(ctxid))

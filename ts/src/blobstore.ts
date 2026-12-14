@@ -56,6 +56,7 @@ export interface BlobStoreInterface {
   write: (root: string, index: number, bytes: Uint8Array) => Promise<void>
   has: (root: string) => Promise<{size?: number; pieces: Uint8Array} | null>
   list: (root: string) => Promise<Uint8Array | null>
+  owners: (root: string) => Promise<string[]>
   read: (root: string, start: number, end: number) => Promise<Uint8Array>
   ref: (root: string, owner: string, change: number) => Promise<RefCounts>
   remove: (root: string) => Promise<void>
@@ -516,6 +517,8 @@ const BlobStore = (
       }
     },
     list: async root => (await look(root)).list ?? null,
+    // The owners referring to a blob, with "" for unsigned data.
+    owners: async root => Object.keys((await look(root)).refs),
     // Reads bytes from start to end, which should be present.
     read: (root, start, end) => store.readRange(root, start, end),
     // Adds or removes a reference to a blob for an owner, with "" for

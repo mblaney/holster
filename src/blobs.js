@@ -77,7 +77,18 @@ const Blobs = (store, keepBlobs, usage) => {
     },
     write: async (root, index, bytes) => {
       if (queue?.[root]) written.set(root, Date.now())
+      const before = (await store.has(root))?.size
       await store.write(root, index, bytes)
+      if (!usage || before !== undefined) return
+
+      // Owners referred to a blob before it was stored here when it was over
+      // their limit, so its size counts towards them once it's known.
+      const size = (await store.has(root))?.size
+      if (size === undefined) return
+
+      for (const owner of await store.owners(root)) {
+        if (owner) usage(owner, size)
+      }
     },
     // Records a reference to a blob being added or removed, for an owner,
     // with "" for unsigned data, and returns the new counts as the store

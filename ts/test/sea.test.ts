@@ -92,6 +92,55 @@ describe("SEA", () => {
     })
   })
 
+  test("encrypt and decrypt bytes await", (t, done) => {
+    ;(async (): Promise<void> => {
+      const pair: UserPair = await SEA.pair()
+      // Larger than SafeBuffer's 10MB limit.
+      const data = new Uint8Array(11 * 1024 * 1024)
+      for (let i = 0; i < data.length; i += 4096) data[i] = i % 256
+      const enc = await SEA.encrypt(data, pair)
+      assert.ok(enc instanceof Uint8Array)
+      assert.equal(enc.length, data.length + 40)
+      const dec = await SEA.decrypt(enc, pair)
+      assert.ok(dec instanceof Uint8Array)
+      assert.deepEqual(dec, data)
+      done()
+    })()
+  })
+
+  test("encrypt and decrypt bytes callback", (t, done) => {
+    SEA.pair((pair: UserPair) => {
+      SEA.encrypt(new Uint8Array([1, 2, 3]), pair, (enc: Uint8Array | null) => {
+        SEA.decrypt(enc, pair, (dec: unknown) => {
+          assert.deepEqual(dec, new Uint8Array([1, 2, 3]))
+          done()
+        })
+      })
+    })
+  })
+
+  test("encrypt and decrypt empty bytes", (t, done) => {
+    ;(async (): Promise<void> => {
+      const pair: UserPair = await SEA.pair()
+      const enc = await SEA.encrypt(new Uint8Array(0), pair)
+      assert.equal(enc?.length, 40)
+      const dec = await SEA.decrypt(enc, pair)
+      assert.deepEqual(dec, new Uint8Array(0))
+      done()
+    })()
+  })
+
+  test("encrypt and decrypt bytes with wrong key", (t, done) => {
+    ;(async (): Promise<void> => {
+      const alice: UserPair = await SEA.pair()
+      const bob: UserPair = await SEA.pair()
+      const enc = await SEA.encrypt(new Uint8Array([1, 2, 3]), alice)
+      assert.equal(await SEA.decrypt(enc, bob), null)
+      assert.equal(await SEA.decrypt(enc?.subarray(0, 30) ?? null, alice), null)
+      done()
+    })()
+  })
+
   test("sign and verify string await", (t, done) => {
     ;(async (): Promise<void> => {
       const pair: UserPair = await SEA.pair()
