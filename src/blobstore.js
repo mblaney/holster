@@ -415,6 +415,8 @@ const BlobStore = (opt, store = backend(opt)) => {
       }
     },
     list: async root => (await look(root)).list ?? null,
+    // The owners referring to a blob, with "" for unsigned data.
+    owners: async root => Object.keys((await look(root)).refs),
     // Reads bytes from start to end, which should be present.
     read: (root, start, end) => store.readRange(root, start, end),
     // Adds or removes a reference to a blob for an owner, with "" for

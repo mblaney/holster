@@ -473,9 +473,43 @@ which every websocket implementation passes through unchanged.
 
 Graph messages go to every relay a client has, and a relay passes on what
 isn't for itself. Blob messages don't: each one goes to exactly one
-connection, and is answered where it arrives and never passed on. A reader
-asks one relay at a time, a relay asks the connection whose put it's holding,
-and a reply goes back to whoever asked.
+connection, and is answered where it arrives. A reader asks one relay at a
+time, a relay asks the connection whose put it's holding, and a reply goes
+back to whoever asked.
+
+A relay that doesn't have what's asked for finds it, see
+[Passing blobs on](#passing-blobs-on). That's the only time a relay asks on
+anyone else's behalf, and it does it with requests of its own, so a reply
+still goes back to the connection that asked.
+
+### Passing blobs on
+
+A relay doesn't store a blob that's over `maxBlobSize` or would take an owner
+over their limit (see [Relay rules](#relay-rules)), and the put that refers to
+it is applied anyway. Readers still need the bytes, so a relay asked for a
+blob it doesn't have gets it from a connection that does:
+
+- **Finding it:** the relay asks each of its other open connections for the
+  piece list. The first list that's checked against the root wins, and the
+  relay remembers that connection for the blob for five minutes after it was
+  last used, or until it closes. Requests for the same blob while it's being
+  found share the search.
+- **The size:** a peer sends a blob's size with its piece list when it knows
+  it, so a relay can answer a get for the blob's node, `&<root>`, without
+  storing it. A relay answers those gets itself, rather than passing them on
+  as it does other gets, since a peer without the blob would answer null.
+- **Pieces:** a request for a piece the relay doesn't have is asked of that
+  connection, and the piece is checked against the list before it's passed
+  on, so the device holding the file can't send anything else. Nothing is
+  stored on the way through.
+- **Limits:** passing a piece on uses one of the eight answers the relay gives
+  the reader's connection at once, and one of the four requests it keeps in
+  flight to the holder's connection, so pass-through is bounded the same way
+  as everything else.
+
+If no connection has the blob, the reader gets `null`, as it would from a
+relay that doesn't have it. When the device that has the file comes back, the
+next read finds it.
 
 They also skip a client's send queue and its send rate, which are there to
 keep graph messages from overloading a relay. The requester sets the pace
@@ -543,7 +577,8 @@ for pieces, they never push them:
 3. It asks the connection the put came from for the piece list, and checks it
    against the root. The list's length gives the blob's size to within a
    piece, so a blob over `maxBlobSize`, or one that would take its owner over
-   their limit, is rejected here, before any pieces are sent.
+   their limit, isn't fetched. The put is applied without it, and the blob is
+   passed on when it's read (see [Passing blobs on](#passing-blobs-on)).
 4. It asks for each piece it doesn't have, four at a time, checks it and
    writes it to the blob store. Another put referring to the same blob while
    it's being fetched waits for the same fetch.
@@ -560,32 +595,41 @@ ignores repeats, and a relay acknowledges a put it already has, so the writer
 knows it arrived. A client sends a put to every relay it has, and the first
 acknowledgement is enough, as it is for any other put.
 
-Since a relay's graph only ever refers to complete blobs, readers never meet a
-blob that's still arriving. A relay fetches a blob from the connection whose
+Since a relay's graph only refers to blobs it has complete, or doesn't store
+and passes on, readers never meet a blob that's still arriving. A relay
+fetches a blob from the connection whose
 put referred to it. Fetching from other relays and peers would use the same
 requests.
 
 ## Relay rules
 
 - **Uploads:** a relay only fetches blobs that a put it has received refers
-  to, and only applies the put once the blob is complete. With `secure` set,
-  that's a signed put, so a blob always belongs to an account.
-- **Storage limits:** with `userLimit` set, a blob's size counts once against
+  to, and only applies the put once the blob is complete, or once it's
+  decided not to store it. With `secure` set, that's a signed put, so a blob
+  always belongs to an account.
+- **Storage limits:** limits only decide what a relay stores, never what
+  clients can do. With `userLimit` set, a blob's size counts once against
   each owner of a rel to it, however many rels that owner has. The piece list
-  gives the size before any pieces are sent, so a put that would take its
-  owner over their limit is rejected before the blob is fetched. The size is
-  added to the owner's usage when their count for the blob goes from 0 to 1,
-  and taken off when it goes back to 0.
+  gives the size before any pieces are sent, so a blob that would take its
+  owner over their limit isn't fetched, but the put is applied and the blob
+  is passed on when it's read. A blob the relay already has is never refused.
+  The size is added to the owner's usage when their count for the blob goes
+  from 0 to 1, or once the blob is stored if they referred to it first, and
+  taken off when the count goes back to 0.
 - **Keeping:** a relay removes blobs nothing refers to, unless it's set to keep
   them all.
-- **Size:** `maxBlobSize` caps the size a relay accepts, 4GiB by default,
+- **Size:** `maxBlobSize` caps the size a relay stores, 4GiB by default,
   which covers any audio or video an app is likely to store, and keeps a
-  piece list to 512KiB. A relay that needs larger blobs can raise it.
+  piece list to 512KiB. A larger blob is passed on rather than stored, the
+  same as one over a limit. A relay that needs to store larger blobs can
+  raise it.
 - **Requests:** a relay answers requests for any root it has. A root comes
   from the graph or from the file itself, so anyone with a copy of a file can
   tell whether a relay has it, by asking or by how quickly an upload of it is
-  acknowledged. An app storing private files encrypts them before putting
-  them, so the same file under different keys has different roots.
+  acknowledged. A relay passes on requests for roots it doesn't have, so the
+  same goes for the devices connected to it. An app storing private files
+  encrypts them before putting them, so the same file under different keys
+  has different roots.
 - **Rate limits:** blob messages don't count towards a connection's message
   rate limit, since an upload alone can be thousands of pieces. Instead a peer
   answers up to 8 requests from a connection at once, and replies `busy` to
@@ -596,11 +640,13 @@ requests.
 Holster's core never speaks HTTP. Blobs are made to be served over it though,
 since a root never changes and identifies its content exactly:
 
-- **Service worker, in the browser:** planned for holster-browser, a small
-  module a service worker can use to answer range requests for
-  `/blob/<root>` from the Origin Private File System, asking the page to
-  fetch any missing pieces over the websocket. Media elements can then
-  stream, seek and work offline, and long press shows the address.
+- **Service worker, in the browser:** holster-browser's `serveMedia` answers
+  range requests for `/media/<root>` in an app's service worker. It asks the
+  page for each range, and the page reads it with
+  `holster.get("&<root>").read(start, end)`, which uses whichever store the
+  page has, the Origin Private File System or IndexedDB, and fetches any
+  missing pieces over the websocket. Media elements can then stream, seek and
+  work offline. Outside holster, apps call the root a ref.
 - **Companion package, on a relay:** if one's needed, a read only HTTP
   handler that serves `/blob/<root>` ranges from the blob store, with the root
   as its `ETag` and `Cache-Control: immutable`, so browsers, proxies and CDNs

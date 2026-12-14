@@ -80,6 +80,64 @@ const propertyText = (
 ): string => JSON.stringify([soul, key, value, state])
 
 /**
+ * Encrypt data with a key pair
+ */
+function encrypt(
+  data: Uint8Array,
+  pair: Partial<UserPair> | null,
+  cb?: Callback<Uint8Array | null>,
+): Promise<Uint8Array | null>
+function encrypt(
+  data: unknown,
+  pair: Partial<UserPair> | null,
+  cb?: Callback<EncryptedData | null>,
+): Promise<EncryptedData | null>
+async function encrypt(
+  data: unknown,
+  pair: Partial<UserPair> | null,
+  cb?: Callback<Uint8Array | null> | Callback<EncryptedData | null>,
+): Promise<Uint8Array | EncryptedData | null> {
+  // Each overload's callback is given what that overload returns.
+  const done = cb as Callback<Uint8Array | EncryptedData | null> | undefined
+  if (!pair || !pair.epriv) {
+    if (done) done(null)
+    return null
+  }
+
+  // Bytes are encrypted as they are and returned as bytes, with the salt and
+  // IV in front, so a file can be put as a blob.
+  const bytes = data instanceof Uint8Array
+  const rand = {s: utils.random(9), iv: utils.random(15)}
+  const ct = await utils.aeskey(pair.epriv, rand.s).then(aes => {
+    return utils.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv: new Uint8Array(rand.iv),
+      },
+      aes,
+      bytes
+        ? (data as BufferSource)
+        : new TextEncoder().encode(utils.stringify(data)),
+    )
+  })
+  let enc: Uint8Array | EncryptedData
+  if (bytes) {
+    enc = new Uint8Array(24 + ct.byteLength)
+    enc.set(rand.s)
+    enc.set(rand.iv, 9)
+    enc.set(new Uint8Array(ct), 24)
+  } else {
+    enc = {
+      ct: SafeBuffer.from(ct, "binary").toString("base64"),
+      iv: rand.iv.toString("base64"),
+      s: rand.s.toString("base64"),
+    }
+  }
+  if (done) done(enc)
+  return enc
+}
+
+/**
  * SEA cryptographic operations
  */
 const SEA = {
@@ -122,70 +180,54 @@ const SEA = {
     return pair
   },
 
-  /**
-   * Encrypt data with a key pair
-   */
-  encrypt: async (
-    data: unknown,
-    pair: Partial<UserPair> | null,
-    cb?: Callback<EncryptedData | null>,
-  ): Promise<EncryptedData | null> => {
-    if (!pair || !pair.epriv) {
-      if (cb) cb(null)
-      return null
-    }
-
-    const rand = {s: utils.random(9), iv: utils.random(15)}
-    const ct = await utils.aeskey(pair.epriv, rand.s).then(aes => {
-      return utils.subtle.encrypt(
-        {
-          name: "AES-GCM",
-          iv: new Uint8Array(rand.iv),
-        },
-        aes,
-        new TextEncoder().encode(utils.stringify(data)),
-      )
-    })
-    const enc: EncryptedData = {
-      ct: SafeBuffer.from(ct, "binary").toString("base64"),
-      iv: rand.iv.toString("base64"),
-      s: rand.s.toString("base64"),
-    }
-    if (cb) cb(enc)
-    return enc
-  },
+  encrypt,
 
   /**
    * Decrypt data with a key pair
    */
   decrypt: async (
-    enc: Partial<EncryptedData> | null,
+    enc: Partial<EncryptedData> | Uint8Array | null,
     pair: Partial<UserPair> | null,
     cb?: Callback<unknown | null>,
   ): Promise<unknown | null> => {
-    if (!enc || !enc.ct || !enc.iv || !enc.s || !pair || !pair.epriv) {
+    if (!enc || !pair || !pair.epriv) {
       if (cb) cb(null)
       return null
     }
 
-    const data = {
-      ct: SafeBuffer.from(enc.ct, "base64"),
-      iv: SafeBuffer.from(enc.iv, "base64"),
-      s: SafeBuffer.from(enc.s, "base64"),
+    let data
+    if (enc instanceof Uint8Array) {
+      data = {
+        ct: enc.subarray(24),
+        iv: enc.subarray(9, 24),
+        s: SafeBuffer.from(enc.subarray(0, 9)),
+      }
+    } else if (enc.ct && enc.iv && enc.s) {
+      data = {
+        ct: new Uint8Array(SafeBuffer.from(enc.ct, "base64")),
+        iv: new Uint8Array(SafeBuffer.from(enc.iv, "base64")),
+        s: SafeBuffer.from(enc.s, "base64"),
+      }
+    } else {
+      if (cb) cb(null)
+      return null
     }
     try {
       const ct = await utils.aeskey(pair.epriv, data.s).then(aes => {
         return utils.subtle.decrypt(
           {
             name: "AES-GCM",
-            iv: new Uint8Array(data.iv),
+            iv: data.iv as BufferSource,
             tagLength: 128,
           },
           aes,
-          new Uint8Array(data.ct),
+          data.ct as BufferSource,
         )
       })
-      const dec = utils.parse(new TextDecoder("utf8").decode(ct))
+      const dec =
+        enc instanceof Uint8Array
+          ? new Uint8Array(ct)
+          : utils.parse(new TextDecoder("utf8").decode(ct))
       if (cb) cb(dec)
       return dec
     } catch {

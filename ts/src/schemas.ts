@@ -187,6 +187,8 @@ export const WireMessageSchema = z.object({
   get: LexSchema.optional(),
   put: GraphSchema.optional(),
   blob: BlobRequestSchema.optional(),
+  // A blob's size, sent with its piece list when it's known.
+  size: z.number().optional(),
   err: z.string().optional(),
   throttle: z.number().optional(),
 })
