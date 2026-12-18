@@ -98,6 +98,11 @@ describe("holster.on", () => {
         callCount++
         if (callCount === 1) {
           assert.equal(data, "update1")
+          // The listener reads the latest value when it fires, so the second
+          // update waits for the first to be seen.
+          holster.get("key3").put("update2", err => {
+            assert.equal(err, null)
+          })
         } else if (callCount === 2) {
           assert.equal(data, "update2")
           done()
@@ -107,12 +112,6 @@ describe("holster.on", () => {
       holster.get("key3").put("update1", err => {
         assert.equal(err, null)
       })
-
-      setTimeout(() => {
-        holster.get("key3").put("update2", err => {
-          assert.equal(err, null)
-        })
-      }, 200)
     })
   })
 
