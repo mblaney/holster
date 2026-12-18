@@ -794,7 +794,9 @@ describe("wire reading from relays that misbehave", () => {
         }
         return "not found"
       },
-      20,
+      // Long enough that each read's own work can't change which finishes
+      // first.
+      100,
     )
     const client = await reader(1294)
     const longRoot = (await hash(long)).root
