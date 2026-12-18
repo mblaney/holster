@@ -96,12 +96,35 @@ const Holster = opt => {
   // freshly created rel's target can still be mid-flight when first read.
   // Shared by a one-off get() resolving rels found on the returned node,
   // and by on()'s live retry when a watched property turns out to be a rel.
+  // get, next and on take lex, a callback and options, each of them optional
+  // but in that order, and on also takes a boolean get after the callback.
+  // Lex is a string, an array or an object with lex keys, so it can be told
+  // apart from options.
+  const lexKeys = [".", "*", ">", "<"]
+  const isLex = value =>
+    typeof value === "string" ||
+    Array.isArray(value) ||
+    (utils.obj.is(value) && lexKeys.some(key => key in value))
+  const readArgs = (...args) => {
+    args = args.filter(arg => arg !== null && typeof arg !== "undefined")
+    return {
+      lex: isLex(args[0]) ? args.shift() : null,
+      cb: typeof args[0] === "function" ? args.shift() : undefined,
+      _get: typeof args[0] === "boolean" ? args.shift() : undefined,
+      _opt: args[0],
+    }
+  }
+
   const readRelTarget = async (id, ctxUser, _opt, retries = 0) => {
     const data = await new Promise(res => {
       const _ctxid = utils.text.random()
       allctx.set(_ctxid, {chain: [{item: null, soul: id}], user: ctxUser})
       api(_ctxid).next(null, res, _opt)
     })
+    if (data === null && retries >= 5 && _opt?.progress) {
+      const {progress} = _opt
+      progress.update(++progress.read, progress.found)
+    }
     if (data !== null || retries >= 5) return data
     await new Promise(resolve => setTimeout(resolve, 50))
     return readRelTarget(id, ctxUser, _opt, retries + 1)
@@ -120,13 +143,18 @@ const Holster = opt => {
   // onto the long-lived user object) - that object has no chain to resolve
   // at all, and giving user itself a .then would make a bare `await user`
   // (or passing it to Promise.all, etc) silently try to resolve one.
-  const awaitable = chainApi => ({
+  const awaitable = (chainApi, _opt) => ({
     ...chainApi,
-    then: resolve => chainApi.next(null, resolve),
+    then: resolve => chainApi.next(null, resolve, _opt),
   })
 
   const api = ctxid => {
     const get = (lex, soul, ack, _opt) => {
+      // The progress option is given a count of the nodes read and found so
+      // far, shared by the reads of the rels below.
+      if (typeof _opt?.progress === "function") {
+        _opt = {..._opt, progress: {update: _opt.progress, read: 0, found: 1}}
+      }
       wire.get(
         utils.obj.put(lex, "#", soul),
         async msg => {
@@ -135,6 +163,14 @@ const Holster = opt => {
             delete msg.put[soul]._
             delete msg.put[soul][utils.userPublicKey]
             delete msg.put[soul][utils.userSignature]
+            if (_opt?.progress) {
+              const {progress} = _opt
+              for (const value of Object.values(msg.put[soul])) {
+                const id = utils.rel.is(value)
+                if (id && id[0] !== "&") progress.found++
+              }
+              progress.update(++progress.read, progress.found)
+            }
             // Resolve any rels on the node before returning to the user. Rels
             // to blobs are left as they are, so data that's copied somewhere
             // else still refers to the blob.
@@ -481,11 +517,7 @@ const Holster = opt => {
 
     return {
       get: (key, lex, cb, _opt) => {
-        if (typeof lex === "function") {
-          _opt = cb
-          cb = lex
-          lex = null
-        }
+        ;({lex, cb, _opt} = readArgs(lex, cb, _opt))
         if (key === null || key === "" || key === "_" || key === "__proto__") {
           console.log("error please provide a key")
           if (cb) cb(null)
@@ -510,7 +542,7 @@ const Holster = opt => {
           ],
           cb: cb,
         })
-        if (!cb) return awaitable(api(ctxid))
+        if (!cb) return awaitable(api(ctxid), _opt)
 
         const _done = done(ctxid)
         // When there's a callback need to resolve the context first.
@@ -529,11 +561,7 @@ const Holster = opt => {
             }
           }
         }
-        if (typeof lex === "function") {
-          _opt = cb
-          cb = lex
-          lex = null
-        }
+        ;({lex, cb, _opt} = readArgs(lex, cb, _opt))
         if (!ctxid) {
           console.log("error please provide a key using get(key)")
           if (cb) cb(null)
@@ -567,7 +595,7 @@ const Holster = opt => {
         // Push the key to the context as it needs a soul lookup.
         // (null is used to call the api with updated context)
         if (key !== null) ctx.chain.push({item: String(key), soul: null})
-        if (!ctx.cb) return awaitable(api(ctxid))
+        if (!ctx.cb) return awaitable(api(ctxid), _opt)
 
         // When there's a callback need to resolve the context first.
         const {soul} = resolve({get: lex, _opt: _opt}, _ack)
@@ -819,12 +847,7 @@ const Holster = opt => {
         )
       },
       on: (lex, cb, _get, _opt) => {
-        if (typeof lex === "function") {
-          _opt = _get
-          _get = cb
-          cb = lex
-          lex = null
-        }
+        ;({lex, cb, _get, _opt} = readArgs(lex, cb, _get, _opt))
         if (typeof cb !== "function") {
           console.log("error on() requires a callback function")
           return
@@ -1156,11 +1179,7 @@ const Holster = opt => {
           // Need to provide a user specific get() function to know if user
           // context should be checked.
           user.get = (keys, lex, cb, _opt) => {
-            if (typeof lex === "function") {
-              _opt = cb
-              cb = lex
-              lex = null
-            }
+            ;({lex, cb, _opt} = readArgs(lex, cb, _opt))
 
             let pub = null
             let key = null
@@ -1201,7 +1220,7 @@ const Holster = opt => {
             ctxid = utils.text.random()
             const chain = [{item: String(key), soul: "~" + pub}]
             allctx.set(ctxid, {chain: chain, user: user.is, cb: cb})
-            if (!cb) return awaitable(api(ctxid))
+            if (!cb) return awaitable(api(ctxid), _opt)
 
             // When there's a callback need to resolve the context first.
             const _done = done(ctxid)

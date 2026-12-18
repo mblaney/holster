@@ -38,8 +38,20 @@ export interface HolsterAPI {
       cb: (data: unknown) => void,
       _opt?: WireOptions,
     ): HolsterAPI
-    (key: string | null, lex: LexWithDot, _opt?: WireOptions): Promise<unknown>
-    (key: string | null, lex?: null, _opt?: WireOptions): AwaitableHolsterAPI
+    (
+      key: string | null,
+      lex: LexWithDot,
+      cb?: null,
+      _opt?: WireOptions,
+    ): Promise<unknown>
+    (key: string | null, lex: LexWithDot, _opt: WireOptions): Promise<unknown>
+    (
+      key: string | null,
+      lex?: null,
+      cb?: null,
+      _opt?: WireOptions,
+    ): AwaitableHolsterAPI
+    (key: string | null, _opt: WireOptions): AwaitableHolsterAPI
   }
   next: {
     (
@@ -53,8 +65,20 @@ export interface HolsterAPI {
       cb: (data: unknown) => void,
       _opt?: WireOptions,
     ): HolsterAPI
-    (key: string | null, lex: LexWithDot, _opt?: WireOptions): Promise<unknown>
-    (key: string | null, lex?: null, _opt?: WireOptions): AwaitableHolsterAPI
+    (
+      key: string | null,
+      lex: LexWithDot,
+      cb?: null,
+      _opt?: WireOptions,
+    ): Promise<unknown>
+    (key: string | null, lex: LexWithDot, _opt: WireOptions): Promise<unknown>
+    (
+      key: string | null,
+      lex?: null,
+      cb?: null,
+      _opt?: WireOptions,
+    ): AwaitableHolsterAPI
+    (key: string | null, _opt: WireOptions): AwaitableHolsterAPI
   }
   put: {
     (data: PutValue, set: boolean, cb: (data?: string | null) => void): void
@@ -68,7 +92,9 @@ export interface HolsterAPI {
       _get?: boolean,
       _opt?: WireOptions,
     ): void
+    (lex: LexWithDot, cb: (data: unknown) => void, _opt: WireOptions): void
     (cb: (data: unknown) => void, _get?: boolean, _opt?: WireOptions): void
+    (cb: (data: unknown) => void, _opt: WireOptions): void
   }
   read: {
     (start?: number, end?: number): Promise<Uint8Array | null>
@@ -202,6 +228,36 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
     return converted
   }
 
+  // get, next and on take lex, a callback and options, each of them optional
+  // but in that order, and on also takes a boolean get after the callback.
+  // Lex is a string, an array or an object with lex keys, so it can be told
+  // apart from options.
+  const lexKeys = [".", "*", ">", "<"]
+  const isLex = (value: unknown): value is LexFilter =>
+    typeof value === "string" ||
+    Array.isArray(value) ||
+    (utils.obj.is(value) && lexKeys.some(key => key in (value as object)))
+  const readArgs = (
+    ...args: unknown[]
+  ): {
+    lexFilter: LexFilter | null
+    callback: ((data: unknown) => void) | undefined
+    _get: boolean | undefined
+    opts: WireOptions | undefined
+  } => {
+    args = args.filter(arg => arg !== null && typeof arg !== "undefined")
+    return {
+      lexFilter: isLex(args[0]) ? (args.shift() as LexFilter) : null,
+      callback:
+        typeof args[0] === "function"
+          ? (args.shift() as (data: unknown) => void)
+          : undefined,
+      _get:
+        typeof args[0] === "boolean" ? (args.shift() as boolean) : undefined,
+      opts: args[0] as WireOptions | undefined,
+    }
+  }
+
   // Reads the current data at a rel's target soul, retrying briefly since a
   // freshly created rel's target can still be mid-flight when first read.
   // Shared by a one-off get() resolving rels found on the returned node,
@@ -217,6 +273,10 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
       allctx.set(_ctxid, {chain: [{item: null, soul: id}], user: ctxUser})
       api(_ctxid).next(null as never, res as never, opt as never)
     })
+    const progress = opt?.progress
+    if (data === null && retries >= 5 && typeof progress === "object") {
+      progress.update(++progress.read, progress.found)
+    }
     if (data !== null || retries >= 5) return data
     await new Promise(resolve => setTimeout(resolve, 50))
     return readRelTarget(id, ctxUser, opt, retries + 1)
@@ -235,10 +295,13 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
   // onto the long-lived user object) - that object has no chain to resolve
   // at all, and giving user itself a .then would make a bare `await user`
   // (or passing it to Promise.all, etc) silently try to resolve one.
-  const awaitable = (chainApi: HolsterAPI): AwaitableHolsterAPI => ({
+  const awaitable = (
+    chainApi: HolsterAPI,
+    opt?: WireOptions,
+  ): AwaitableHolsterAPI => ({
     ...chainApi,
     then: (resolve: (data: unknown) => void) =>
-      chainApi.next(null, resolve as never),
+      chainApi.next(null, resolve as never, opt),
   })
 
   const api = (initCtxid?: string): HolsterAPI => {
@@ -249,6 +312,11 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
       ack: (data: unknown) => void,
       _opt?: WireOptions,
     ): void => {
+      // The progress option is given a count of the nodes read and found so
+      // far, shared by the reads of the rels below.
+      if (typeof _opt?.progress === "function") {
+        _opt = {..._opt, progress: {update: _opt.progress, read: 0, found: 1}}
+      }
       wire.get(
         utils.obj.put(lex as never, "#", soul) as Lex,
         async msg => {
@@ -262,6 +330,14 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
               utils.userSignature
             ]
             const node = msg.put[soul]!
+            const progress = _opt?.progress
+            if (typeof progress === "object") {
+              for (const value of Object.values(node)) {
+                const id = utils.rel.is(value as GraphValue)
+                if (id && id[0] !== "&") progress.found++
+              }
+              progress.update(++progress.read, progress.found)
+            }
             // Rels to blobs are left as they are, so data that's copied
             // somewhere else still refers to the blob.
             await Promise.all(
@@ -668,23 +744,11 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
       get: function (
         this: HolsterAPI,
         key: string | null,
-        lex?: LexFilter | ((data: unknown) => void),
-        cb?: ((data: unknown) => void) | WireOptions,
+        lex?: LexFilter | ((data: unknown) => void) | WireOptions,
+        cb?: ((data: unknown) => void) | WireOptions | null,
         _opt?: WireOptions,
       ): HolsterAPI {
-        let lexFilter: LexFilter | null | undefined
-        let callback: ((data: unknown) => void) | undefined
-        let opts: WireOptions | undefined
-
-        if (typeof lex === "function") {
-          opts = cb as WireOptions
-          callback = lex
-          lexFilter = null
-        } else {
-          lexFilter = lex
-          callback = cb as (data: unknown) => void
-          opts = _opt
-        }
+        let {lexFilter, callback, opts} = readArgs(lex, cb, _opt)
 
         if (key === null || key === "" || key === "_" || key === "__proto__") {
           console.log("error please provide a key")
@@ -710,7 +774,7 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
           ],
           cb: callback,
         })
-        if (!callback) return awaitable(api(ctxid))
+        if (!callback) return awaitable(api(ctxid), opts)
 
         const _done = done(ctxid)
         const result = resolve({get: lexFilter, _opt: opts}, _done)
@@ -721,23 +785,11 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
       next: function (
         this: HolsterAPI,
         key: string | null,
-        lex?: LexFilter | ((data: unknown) => void),
-        cb?: ((data: unknown) => void) | WireOptions,
+        lex?: LexFilter | ((data: unknown) => void) | WireOptions,
+        cb?: ((data: unknown) => void) | WireOptions | null,
         _opt?: WireOptions,
       ): HolsterAPI {
-        let lexFilter: LexFilter | null | undefined
-        let callback: ((data: unknown) => void) | undefined
-        let opts: WireOptions | undefined
-
-        if (typeof lex === "function") {
-          opts = cb as WireOptions
-          callback = lex
-          lexFilter = null
-        } else {
-          lexFilter = lex
-          callback = cb as (data: unknown) => void
-          opts = _opt
-        }
+        let {lexFilter, callback, opts} = readArgs(lex, cb, _opt)
 
         const ack = (ctxid: string) => {
           return (data: unknown): void => {
@@ -778,7 +830,7 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
         }
 
         if (key !== null) ctx.chain.push({item: String(key), soul: null})
-        if (!ctx.cb) return awaitable(api(ctxid))
+        if (!ctx.cb) return awaitable(api(ctxid), opts)
 
         const result = resolve({get: lexFilter, _opt: opts}, _ack)
         if (result) get(lexFilter as never, result.soul!, _ack, opts)
@@ -1076,24 +1128,11 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
 
       on: function (
         lex: LexWithDot | ((data: unknown) => void),
-        cb?: ((data: unknown) => void) | boolean,
-        _get?: boolean,
-        _opt?: WireOptions,
+        cb?: ((data: unknown) => void) | boolean | WireOptions,
+        get?: boolean | WireOptions,
+        opt?: WireOptions,
       ): void {
-        let lexFilter: LexFilter | undefined
-        let callback: (data: unknown) => void
-        let opts: WireOptions | undefined
-
-        if (typeof lex === "function") {
-          opts = _get as never
-          _get = cb as never
-          callback = lex
-          lexFilter = null
-        } else {
-          lexFilter = lex as LexFilter
-          callback = (typeof cb === "function" ? cb : undefined)!
-          opts = _opt
-        }
+        const {lexFilter, callback, _get, opts} = readArgs(lex, cb, get, opt)
 
         if (typeof callback !== "function") {
           console.log("error on() requires a callback function")
@@ -1458,23 +1497,11 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
           ;(user as UserInterface & HolsterAPI).get = function (
             this: HolsterAPI,
             keys: string | string[],
-            lex?: LexFilter | ((data: unknown) => void),
-            cb?: ((data: unknown) => void) | WireOptions,
+            lex?: LexFilter | ((data: unknown) => void) | WireOptions,
+            cb?: ((data: unknown) => void) | WireOptions | null,
             _opt?: WireOptions,
           ): HolsterAPI {
-            let lexFilter: LexFilter | null | undefined
-            let callback: ((data: unknown) => void) | undefined
-            let opts: WireOptions | undefined
-
-            if (typeof lex === "function") {
-              opts = cb as WireOptions
-              callback = lex
-              lexFilter = null
-            } else {
-              lexFilter = lex
-              callback = cb as (data: unknown) => void
-              opts = _opt
-            }
+            const {lexFilter, callback, opts} = readArgs(lex, cb, _opt)
 
             let pub: string | null = null
             let key: string | null = null
@@ -1521,7 +1548,7 @@ const Holster = (opt?: HolsterOptions | string | string[]): HolsterAPI => {
               user: user.is,
               cb: callback as never,
             })
-            if (!callback) return awaitable(api(ctxid))
+            if (!callback) return awaitable(api(ctxid), opts)
 
             const _done = done(ctxid)
             const resolved = resolve({get: lexFilter, _opt: opts}, _done)

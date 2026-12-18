@@ -62,13 +62,21 @@ export interface UserInterface {
     (
       keys: string | string[],
       lex: LexWithDot,
+      cb?: null,
       _opt?: WireOptions,
     ): Promise<unknown>
     (
       keys: string | string[],
+      lex: LexWithDot,
+      _opt: WireOptions,
+    ): Promise<unknown>
+    (
+      keys: string | string[],
       lex?: null,
+      cb?: null,
       _opt?: WireOptions,
     ): AwaitableHolsterAPI
+    (keys: string | string[], _opt: WireOptions): AwaitableHolsterAPI
   }
 }
 
