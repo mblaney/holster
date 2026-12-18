@@ -2,6 +2,7 @@ import fs from "fs"
 import {Server, WebSocket} from "mock-socket"
 import {describe, test, after} from "node:test"
 import assert from "node:assert/strict"
+import util from "node:util"
 import {PIECE_SIZE, hash} from "../src/blob.ts"
 import Blobs from "../src/blobs.ts"
 import BlobStore, {memoryBackend} from "../src/blobstore.ts"
@@ -327,8 +328,21 @@ describe("holster with blobs", () => {
   const holster = Holster({file, wss: new Server("ws://localhost:1285")})
   const path = (root: string): string =>
     `${file}-blobs/${root.slice(0, 2)}/${root.slice(2, 4)}/${root}`
-  const refs = (root: string) =>
-    JSON.parse(fs.readFileSync(`${path(root)}.json`, "utf8")).refs
+  // References are counted after a put resolves, so they're read until they
+  // match or a second has passed.
+  const refsAre = async (root: string, expected: Record<string, number>) => {
+    let refs: unknown
+    for (let tries = 0; tries < 100; tries++) {
+      try {
+        refs = JSON.parse(fs.readFileSync(`${path(root)}.json`, "utf8")).refs
+      } catch {
+        refs = null
+      }
+      if (util.isDeepStrictEqual(refs, expected)) return
+      await wait(10)
+    }
+    assert.deepEqual(refs, expected)
+  }
 
   after(() => {
     fs.rmSync(file, {recursive: true, force: true})
@@ -349,8 +363,7 @@ describe("holster with blobs", () => {
     })
     assert.deepEqual(new Uint8Array(fs.readFileSync(path(root))), data)
 
-    await wait(10)
-    assert.deepEqual(refs(root), {"": 1})
+    await refsAre(root, {"": 1})
   })
 
   test("put stores a Blob, and bytes nested in an object", async () => {
@@ -376,13 +389,11 @@ describe("holster with blobs", () => {
       .get("copies")
       .next("three")
       .put(node as PutValue)
-    await wait(10)
-    assert.deepEqual(refs(root), {"": 2})
+    await refsAre(root, {"": 2})
 
     // Replacing one of them removes its reference.
     await holster.get("copies").next("three").next("blob").put("gone")
-    await wait(10)
-    assert.deepEqual(refs(root), {"": 1})
+    await refsAre(root, {"": 1})
   })
 
   test("a listener waiting for a blob rel gets the blob's node", async () => {
