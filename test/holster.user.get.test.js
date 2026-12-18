@@ -103,6 +103,17 @@ describe("holster.user.get", () => {
     })
   })
 
+  test("progress counts the nodes read and found while resolving", async () => {
+    await user.get("projects").put({p1: {name: "one", items: {i1: {x: 1}}}})
+    const calls = []
+    const data = await user.get("projects", {
+      progress: (read, found) => calls.push([read, found]),
+    })
+    assert.deepEqual(data, {p1: {name: "one", items: {i1: {x: 1}}}})
+    // Four nodes: projects, p1, items and i1.
+    assert.deepEqual(calls.at(-1), [4, 4])
+  })
+
   test("cleanup", (t, done) => {
     fs.rm("test/holster.user.get", {recursive: true, force: true}, err => {
       assert.equal(err, null)

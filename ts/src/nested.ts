@@ -39,7 +39,12 @@ export function attachNested(
   >()
   let latest: Record<string, unknown> | null = null
 
-  const notify = () => cb(latest === null ? null : {...latest})
+  // The top level is always read so its current children get listeners,
+  // but the caller only hears about that read if they asked for get.
+  let quiet = !_get
+  const notify = () => {
+    if (!quiet) cb(latest === null ? null : {...latest})
+  }
 
   const stopChild = (key: string) => {
     const {api: childApi, handler} = childListeners.get(key)!
@@ -51,6 +56,7 @@ export function attachNested(
     if (!obj.is(data)) {
       latest = data as Record<string, unknown> | null
       notify()
+      quiet = false
       return
     }
 
@@ -94,10 +100,11 @@ export function attachNested(
     }
 
     notify()
+    quiet = false
   }
 
   const topLevelApi = chain()
-  topLevelApi.on(topLevelHandler, _get, opt)
+  topLevelApi.on(topLevelHandler, true, opt)
 
   return () => {
     topLevelApi.off(topLevelHandler)

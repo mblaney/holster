@@ -203,8 +203,17 @@ export const WireOptionsSchema = z
     fast: z.boolean().optional(),
     put: z.boolean().optional(),
     nested: z.boolean().optional(),
+    // Given the nodes read and found so far while a get resolves rels, and
+    // replaced by the counts as they're shared by the reads of the rels.
+    progress: z.custom<ReadProgress | ReadProgressCount>().optional(),
   })
   .optional()
+export type ReadProgress = (read: number, found: number) => void
+export interface ReadProgressCount {
+  update: ReadProgress
+  read: number
+  found: number
+}
 export type WireOptions = z.infer<typeof WireOptionsSchema>
 
 // ============================================================================

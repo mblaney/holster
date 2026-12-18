@@ -117,6 +117,33 @@ describe("holster.on nested", () => {
     assert.equal(last.first.ct, "p1")
   })
 
+  test("options can take the place of get, and existing children are still watched", async t => {
+    await new Promise(resolve => {
+      serverUser.get("shared").next("nested6").next("a").put({ct: "1"}, resolve)
+    })
+
+    const events = []
+    const cb = data => events.push(data)
+    clientUser.get([host, "shared"]).next("nested6").on(cb, {nested: true})
+
+    t.after(() => {
+      clientUser.get([host, "shared"]).next("nested6").off(cb)
+    })
+
+    await new Promise(r => setTimeout(r, 200))
+    // Without get there's no call for the data already there.
+    assert.equal(events.length, 0)
+
+    await new Promise(resolve => {
+      serverUser.get("shared").next("nested6").next("a").put({ct: "2"}, resolve)
+    })
+
+    await new Promise(r => setTimeout(r, 300))
+
+    const last = events[events.length - 1]
+    assert.equal(last.a.ct, "2")
+  })
+
   test("off() stops both top-level and child updates", async () => {
     const events = []
     const cb = data => events.push(data)
